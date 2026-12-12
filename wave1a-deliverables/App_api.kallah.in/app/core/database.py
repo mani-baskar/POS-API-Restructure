@@ -22,100 +22,287 @@ _TRACED_ENGINES_ATTR = "_kallah_tx_tracing_attached"
 
 
 def _tx_duration_ms(tx_state: dict) -> float:
-    return round((time.monotonic_ns() - int(tx_state.get("start_ns") or 0)) / 1_000_000, 2)
+    try:
+        return round((time.monotonic_ns() - int(tx_state.get("start_ns") or 0)) / 1_000_000, 2)
+    except Exception:
+        return 0.0
 
 
-def _emit_tx_event(event_name: str, tx_state: dict, **extra) -> None:
-    corr = dict(tx_state.get("corr") or {})
-    corr.update(extra)
-    emit_trace(
-        event_name,
-        stage="database",
-        tx_id=tx_state.get("tx_id"),
-        duration_ms=_tx_duration_ms(tx_state),
-        **corr,
-    )
+def _safe_emit_tx_event(event_name: str, tx_state: dict, **extra) -> None:
+    """Emit a transaction trace event with strict failure isolation.
+
+    Diagnostic failures MUST NEVER alter business transaction outcomes.
+    """
+    try:
+        corr = dict(tx_state.get("corr") or {})
+        corr.update(extra)
+        emit_trace(
+            event_name,
+            stage="database",
+            tx_id=tx_state.get("tx_id"),
+            duration_ms=_tx_duration_ms(tx_state),
+            **corr,
+        )
+    except Exception:
+        pass
+
+
+def _safe_refresh_corr(tx_state: dict) -> None:
+    try:
+        latest = snapshot_correlation()
+        base = dict(tx_state.get("corr") or {})
+        base.update(latest)
+        tx_state["corr"] = base
+    except Exception:
+        pass
+
+
+def _new_tx_state(*, dbapi_wrapped: bool) -> dict:
+    try:
+        corr = snapshot_correlation()
+    except Exception:
+        corr = {}
+    return {
+        "tx_id": secrets.token_hex(8),
+        "start_ns": time.monotonic_ns(),
+        "corr": corr,
+        "dbapi_wrapped": dbapi_wrapped,
+        "outcome": None,
+    }
+
+
+class _TracedDBAPIConnection:
+    """Transparent DBAPI connection proxy recording true post-DBAPI commit/rollback truth.
+
+    - ``db_commit_confirmed`` is emitted ONLY AFTER ``self._raw.commit()`` returns
+      without raising.
+    - ``db_commit_failed`` is emitted if ``self._raw.commit()`` raises, and the
+      original exception is re-raised untouched.
+    - ``db_rollback`` is emitted after ``self._raw.rollback()`` succeeds for an
+      active transaction.
+    - ``db_rollback_failed`` is emitted if ``self._raw.rollback()`` raises for an
+      active transaction, and the original exception is re-raised untouched.
+    - ``db_connection_invalidated`` is emitted if the connection is closed or
+      invalidated while a transaction has not been confirmed.
+    - Every telemetry operation is strictly failure-isolated so diagnostic errors
+      never alter DBAPI call outcomes.
+    """
+
+    def __init__(self, raw_conn, conn_rec) -> None:
+        object.__setattr__(self, "_raw", raw_conn)
+        object.__setattr__(self, "_conn_rec", conn_rec)
+
+    def _pop_active_tx(self) -> dict | None:
+        try:
+            info = getattr(self._conn_rec, "info", None)
+            if isinstance(info, dict):
+                return info.pop(_TX_INFO_KEY, None)
+        except Exception:
+            pass
+        return None
+
+    def _peek_active_tx(self) -> dict | None:
+        try:
+            info = getattr(self._conn_rec, "info", None)
+            if isinstance(info, dict):
+                return info.get(_TX_INFO_KEY)
+        except Exception:
+            pass
+        return None
+
+    def commit(self):
+        tx_state = self._peek_active_tx()
+        try:
+            result = self._raw.commit()
+        except Exception as exc:
+            try:
+                popped = self._pop_active_tx() or tx_state
+                if popped is not None and popped.get("outcome") is None:
+                    _safe_refresh_corr(popped)
+                    popped["outcome"] = "commit_failed"
+                    _safe_emit_tx_event(
+                        "db_commit_failed",
+                        popped,
+                        tx_outcome="commit_failed",
+                        commit_confirmed=False,
+                        error_code=type(exc).__name__,
+                    )
+            except Exception:
+                pass
+            raise
+        try:
+            popped = self._pop_active_tx() or tx_state
+            if popped is not None and popped.get("outcome") is None:
+                _safe_refresh_corr(popped)
+                popped["outcome"] = "committed"
+                _safe_emit_tx_event(
+                    "db_commit_confirmed",
+                    popped,
+                    tx_outcome="committed",
+                    commit_confirmed=True,
+                )
+        except Exception:
+            pass
+        return result
+
+    def rollback(self):
+        tx_state = self._peek_active_tx()
+        try:
+            result = self._raw.rollback()
+        except Exception as exc:
+            try:
+                popped = self._pop_active_tx() or tx_state
+                if popped is not None and popped.get("outcome") is None:
+                    _safe_refresh_corr(popped)
+                    popped["outcome"] = "rollback_failed"
+                    _safe_emit_tx_event(
+                        "db_rollback_failed",
+                        popped,
+                        tx_outcome="rollback_failed",
+                        commit_confirmed=False,
+                        error_code=type(exc).__name__,
+                    )
+            except Exception:
+                pass
+            raise
+        try:
+            popped = self._pop_active_tx() or tx_state
+            if popped is not None and popped.get("outcome") is None:
+                _safe_refresh_corr(popped)
+                popped["outcome"] = "rolled_back"
+                _safe_emit_tx_event(
+                    "db_rollback",
+                    popped,
+                    tx_outcome="rolled_back",
+                    commit_confirmed=False,
+                )
+        except Exception:
+            pass
+        return result
+
+    def close(self):
+        try:
+            popped = self._pop_active_tx()
+            if popped is not None and popped.get("outcome") is None:
+                _safe_refresh_corr(popped)
+                popped["outcome"] = "invalidated"
+                _safe_emit_tx_event(
+                    "db_connection_invalidated",
+                    popped,
+                    tx_outcome="invalidated",
+                    commit_confirmed=False,
+                    error_code="CONNECTION_CLOSED",
+                )
+        except Exception:
+            pass
+        return self._raw.close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._raw, name)
+
+    def __setattr__(self, name: str, value):
+        return setattr(self._raw, name, value)
+
+
+def _wrap_conn_record(conn_rec, fairy=None) -> bool:
+    """Wrap a pool ConnectionRecord's DBAPI connection in-place if not yet wrapped."""
+    try:
+        if conn_rec is None:
+            return False
+        raw = getattr(conn_rec, "dbapi_connection", None)
+        if raw is None:
+            return False
+        if isinstance(raw, _TracedDBAPIConnection):
+            if fairy is not None and getattr(fairy, "dbapi_connection", None) is not raw:
+                fairy.dbapi_connection = raw
+            return True
+        wrapped = _TracedDBAPIConnection(raw, conn_rec)
+        conn_rec.dbapi_connection = wrapped
+        if fairy is not None:
+            fairy.dbapi_connection = wrapped
+        return True
+    except Exception:
+        return False
 
 
 def attach_transaction_tracing(engine) -> None:
-    """Attach transaction lifecycle listeners with post-commit completion truth.
+    """Attach failure-isolated DBAPI-level transaction lifecycle tracing to ``engine``.
 
-    Important: SQLAlchemy's ``commit`` event fires *before* DBAPI commit()
-    finishes on the wire. Therefore ``commit`` only marks ``commit_attempted``;
-    ``db_commit_confirmed`` is emitted ONLY AFTER the transaction completes
-    cleanly without raising (either on exit from ``begin_transaction()`` /
-    ``transaction()`` or on clean pool ``checkin`` for direct ``engine.begin()``
-    callers). If DBAPI commit raises, ``db_commit_failed`` is emitted instead.
+    Does NOT use pool ``checkin`` as proof of commit. True commit confirmation is
+    emitted strictly after ``DBAPI.commit()`` returns without raising. Handles:
+    - Direct ``engine.begin()`` and ``begin_transaction()``
+    - Explicit ``conn.begin()`` / ``conn.commit()`` and multiple sequential
+      transactions on a single checked-out connection
+    - DBAPI commit exceptions (``db_commit_failed``)
+    - Rollbacks (``db_rollback``) and DBAPI rollback failures (``db_rollback_failed``)
+    - Connection invalidation / soft invalidation / unconfirmed close
+      (``db_connection_invalidated``)
     """
     if getattr(engine, _TRACED_ENGINES_ATTR, False):
         return
     setattr(engine, _TRACED_ENGINES_ATTR, True)
 
+    @event.listens_for(engine, "connect")
+    def _on_connect(_dbapi_connection, connection_record):
+        _wrap_conn_record(connection_record)
+
     @event.listens_for(engine, "begin")
     def _on_begin(conn):
-        conn.info[_TX_INFO_KEY] = {
-            "tx_id": secrets.token_hex(8),
-            "start_ns": time.monotonic_ns(),
-            "corr": snapshot_correlation(),
-            "commit_attempted": False,
-            "outcome": None,
-        }
+        try:
+            fairy = getattr(conn, "connection", None)
+            conn_rec = getattr(fairy, "_connection_record", None) if fairy is not None else None
+            wrapped = _wrap_conn_record(conn_rec, fairy=fairy)
+            conn.info[_TX_INFO_KEY] = _new_tx_state(dbapi_wrapped=wrapped)
+        except Exception:
+            pass
 
     @event.listens_for(engine, "commit")
     def _on_commit(conn):
-        tx_state = conn.info.get(_TX_INFO_KEY)
-        if tx_state is not None:
-            # Refresh correlation snapshot in case operation_uid/change_seq were
-            # populated during the transaction, but DO NOT confirm commit yet.
-            tx_state["corr"] = {**tx_state.get("corr", {}), **snapshot_correlation()}
-            tx_state["commit_attempted"] = True
+        try:
+            tx_state = conn.info.get(_TX_INFO_KEY)
+            if tx_state is not None:
+                # Refresh correlation snapshot right before DBAPI commit() runs,
+                # capturing operation_uid/change_seq populated during the tx.
+                # NEVER mark commit_confirmed here; wait for DBAPI commit() return.
+                _safe_refresh_corr(tx_state)
+        except Exception:
+            pass
 
     @event.listens_for(engine, "rollback")
     def _on_rollback(conn):
-        tx_state = conn.info.pop(_TX_INFO_KEY, None)
-        if tx_state is not None and tx_state.get("outcome") is None:
-            tx_state["corr"] = {**tx_state.get("corr", {}), **snapshot_correlation()}
-            tx_state["outcome"] = "rolled_back"
-            _emit_tx_event(
-                "db_rollback",
-                tx_state,
-                tx_outcome="rolled_back",
-                commit_confirmed=False,
-            )
+        try:
+            tx_state = conn.info.get(_TX_INFO_KEY)
+            if tx_state is not None:
+                _safe_refresh_corr(tx_state)
+        except Exception:
+            pass
 
-    @event.listens_for(engine, "handle_error")
-    def _on_handle_error(exc_context):
-        conn = getattr(exc_context, "connection", None)
-        if conn is None:
-            return
-        tx_state = conn.info.get(_TX_INFO_KEY)
-        if tx_state is not None and tx_state.get("commit_attempted") and tx_state.get("outcome") is None:
-            tx_state["outcome"] = "commit_failed"
-            orig = getattr(exc_context, "original_exception", None) or getattr(
-                exc_context, "sqlalchemy_exception", None
-            )
-            _emit_tx_event(
-                "db_commit_failed",
-                tx_state,
-                tx_outcome="commit_failed",
-                commit_confirmed=False,
-                error_code=type(orig).__name__ if orig is not None else "COMMIT_ERROR",
-            )
-            conn.info.pop(_TX_INFO_KEY, None)
+    def _handle_invalidation(_dbapi_connection, connection_record, exception):
+        try:
+            info = getattr(connection_record, "info", None)
+            if not isinstance(info, dict):
+                return
+            tx_state = info.pop(_TX_INFO_KEY, None)
+            if tx_state is not None and tx_state.get("outcome") is None:
+                _safe_refresh_corr(tx_state)
+                tx_state["outcome"] = "invalidated"
+                _safe_emit_tx_event(
+                    "db_connection_invalidated",
+                    tx_state,
+                    tx_outcome="invalidated",
+                    commit_confirmed=False,
+                    error_code=type(exception).__name__ if exception is not None else "CONNECTION_INVALIDATED",
+                )
+        except Exception:
+            pass
 
-    @event.listens_for(engine, "checkin")
-    def _on_checkin(_dbapi_connection, connection_record):
-        # Fallback for direct engine.begin() callers outside begin_transaction():
-        # checkin runs only after commit() returned and connection closed cleanly.
-        tx_state = connection_record.info.pop(_TX_INFO_KEY, None)
-        if tx_state is not None and tx_state.get("commit_attempted") and tx_state.get("outcome") is None:
-            tx_state["outcome"] = "committed"
-            _emit_tx_event(
-                "db_commit_confirmed",
-                tx_state,
-                tx_outcome="committed",
-                commit_confirmed=True,
-            )
+    @event.listens_for(engine, "invalidate")
+    def _on_invalidate(dbapi_connection, connection_record, exception):
+        _handle_invalidation(dbapi_connection, connection_record, exception)
+
+    @event.listens_for(engine, "soft_invalidate")
+    def _on_soft_invalidate(dbapi_connection, connection_record, exception):
+        _handle_invalidation(dbapi_connection, connection_record, exception)
 
 
 def current_db_env() -> str:
@@ -215,56 +402,14 @@ def get_engine():
 
 @contextmanager
 def begin_transaction(engine=None):
-    """Execute a transaction and confirm commit ONLY AFTER DBAPI commit succeeds."""
+    """Execute a transaction with DBAPI-level post-commit confirmation tracing."""
     target = engine if engine is not None else get_engine()
-    attach_transaction_tracing(target)
-    tx_state: dict | None = None
     try:
-        with target.begin() as connection:
-            tx_state = connection.info.get(_TX_INFO_KEY)
-            if tx_state is None:
-                tx_state = {
-                    "tx_id": secrets.token_hex(8),
-                    "start_ns": time.monotonic_ns(),
-                    "corr": snapshot_correlation(),
-                    "commit_attempted": False,
-                    "outcome": None,
-                }
-                connection.info[_TX_INFO_KEY] = tx_state
-            yield connection
-            tx_state["corr"] = {**tx_state.get("corr", {}), **snapshot_correlation()}
-    except Exception as exc:
-        if tx_state is not None and tx_state.get("outcome") is None:
-            tx_state["corr"] = {**tx_state.get("corr", {}), **snapshot_correlation()}
-            if tx_state.get("commit_attempted"):
-                tx_state["outcome"] = "commit_failed"
-                _emit_tx_event(
-                    "db_commit_failed",
-                    tx_state,
-                    tx_outcome="commit_failed",
-                    commit_confirmed=False,
-                    error_code=type(exc).__name__,
-                )
-            else:
-                tx_state["outcome"] = "rolled_back"
-                _emit_tx_event(
-                    "db_rollback",
-                    tx_state,
-                    tx_outcome="rolled_back",
-                    commit_confirmed=False,
-                    error_code=type(exc).__name__,
-                )
-        raise
-    else:
-        # Reached ONLY AFTER target.begin().__exit__ completed DBAPI commit() cleanly.
-        if tx_state is not None and tx_state.get("outcome") is None:
-            tx_state["outcome"] = "committed"
-            _emit_tx_event(
-                "db_commit_confirmed",
-                tx_state,
-                tx_outcome="committed",
-                commit_confirmed=True,
-            )
+        attach_transaction_tracing(target)
+    except Exception:
+        pass
+    with target.begin() as connection:
+        yield connection
 
 
 @contextmanager

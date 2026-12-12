@@ -309,12 +309,12 @@ def push(session, operations):
         params = {**scope, **operation}
         with operation_trace_scope(
             sync_engine="legacy_v1",
-            domain=operation["entity_type"],
+            domain="sync_probe",
             operation_uid=operation["opid"],
-            local_seq=operation["local_sequence"],
-            aggregate_kind=operation["entity_type"],
+            local_seq=operation["local_seq"],
+            aggregate_kind="sync_probe",
             aggregate_uid=operation["entity_key"],
-            request_hash=operation["digest"],
+            request_hash=operation["digest"].hex(),
         ):
             op_replayed = False
             op_seq = None

@@ -1,16 +1,22 @@
-"""Non-blocking, bounded, allowlist-redacted sync & request trace observability.
+"""Non-blocking, bounded, schema-validated sync & request trace observability.
 
 Guarantees:
 - Never mutates HTTP JSON response payloads (header-only propagation).
 - Never blocks billing, sync, or database transactions (bounded async queue
   with drop-on-full and blanket exception isolation).
-- Maintains independent per-operation correlation via contextvars.ContextVar
-  across multi-operation requests, retries, replays, and concurrent threads.
-- Explicitly surfaces dropped diagnostic events via dropped_total, rate-limited
-  trace_telemetry_degraded records, and X-Kallah-Trace-Dropped response header
-  so missing telemetry is never mistaken for synchronization success.
-- Strictly redacts credentials, tokens, keys, signed URLs, SQL values, and PII
-  through an explicit field allowlist and byte cap.
+- Restores ContextVar state strictly via token reset on Flask teardown_request
+  and request_trace_context exit across consecutive requests, exceptions,
+  concurrent threads, and background operations.
+- Uses normalized route templates (e.g. ``/api/v1/sales/<int:id>`` or
+  ``<unmatched>``) instead of raw request paths.
+- Enforces field-specific allowlist validation so secrets, tokens, emails,
+  phone numbers, signed URLs, SQL text, and PII cannot enter logs even through
+  allowlisted fields.
+- Explicitly distinguishes queue overflow, asynchronous sink failures,
+  truncated events, and enqueue/serialization errors via separate counters,
+  rate-limited ``trace_telemetry_degraded`` notices, ``X-Kallah-Trace-Dropped``,
+  and ``X-Kallah-Trace-Degraded`` headers so incomplete telemetry is never
+  represented as verified success.
 """
 from __future__ import annotations
 
@@ -19,6 +25,7 @@ from contextlib import contextmanager
 import contextvars
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -30,18 +37,70 @@ from typing import Any, Callable
 
 TRACE_HEADER = "X-Kallah-Trace-Id"
 DROPPED_HEADER = "X-Kallah-Trace-Dropped"
+DEGRADED_HEADER = "X-Kallah-Trace-Degraded"
+
+DEGRADED_QUEUE_OVERFLOW = "QUEUE_OVERFLOW"
+DEGRADED_SINK_FAILURE = "SINK_FAILURE"
+DEGRADED_EVENT_TRUNCATED = "EVENT_TRUNCATED"
+DEGRADED_ENQUEUE_ERROR = "ENQUEUE_ERROR"
 
 DEFAULT_QUEUE_MAXSIZE = 512
 MAX_EVENT_BYTES = 2048
 MAX_STRING_LEN = 128
 FLUSH_TIMEOUT_SECONDS = 0.25
 
-_TRACE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{8,64}$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_SENSITIVE_VALUE_RE = re.compile(
-    r"(?i)(bearer\s+|x-amz-signature=|x-amz-credential=|pragma\s+key|"
-    r"password\s*=|secret\s*=|https?://[^\s]*[?&]x-amz-)"
+_TRACE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{8,64}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{4,64}$")
+_TX_ID_RE = re.compile(r"^[0-9a-f]{8,32}$")
+_HEX_HASH_RE = re.compile(r"^[0-9a-f]{16,64}$")
+_SNAKE_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+_ERROR_CODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{1,63}$")
+_DOMAIN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,62}$")
+_ROUTE_TEMPLATE_RE = re.compile(
+    r"^(?:<unmatched>|/(?:[A-Za-z0-9._~/-]|<[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z_][A-Za-z0-9_]*)?>){0,127})$"
 )
+_DEGRADED_REASONS_RE = re.compile(r"^[A-Z_]+(?:,[A-Z_]+)*$")
+_PURE_PHONE_DIGITS_RE = re.compile(r"^\d{10,15}$")
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}")
+_SENSITIVE_SUBSTRING_RE = re.compile(
+    r"(?i)(bearer\b|x-amz-|pragma\b|password|secret|apikey|api_key|"
+    r"access_key|private_key|authorization|sqlcipher|https?://|"
+    r"select\s+|insert\s+|update\s+|delete\s+|drop\s+|union\s+)"
+)
+
+_ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+_ALLOWED_ENVS = frozenset({"dev", "tst", "prd"})
+_ALLOWED_TELEMETRY_STATUS = frozenset({"COMPLETE", "TELEMETRY_INCOMPLETE", "TRUNCATED"})
+_ALLOWED_TX_OUTCOMES = frozenset({
+    "committed",
+    "commit_failed",
+    "rolled_back",
+    "rollback_failed",
+    "invalidated",
+})
+_ALLOWED_SYNC_ENGINES = frozenset({
+    "system_sync",
+    "business_v2",
+    "legacy_v1",
+    "infrastructure_sync",
+    "media_sync",
+    "settings_sync",
+    "financial_sync",
+    "financial_phase1",
+    "financial_v2",
+})
+_ALLOWED_ATTEMPT_OUTCOMES = frozenset({
+    "APPLIED",
+    "REPLAYED",
+    "REJECTED",
+    "CONFLICT",
+    "IDEMPOTENCY_CONFLICT",
+    "SYNC_RETRY",
+    "FAILED",
+})
 
 ALLOWED_FIELDS = frozenset({
     "event",
@@ -50,7 +109,7 @@ ALLOWED_FIELDS = frozenset({
     "trace_id",
     "request_id",
     "method",
-    "path",
+    "route_template",
     "status_code",
     "error_code",
     "duration_ms",
@@ -79,6 +138,11 @@ ALLOWED_FIELDS = frozenset({
     "row_count",
     "dropped_count",
     "dropped_total",
+    "overflow_drop_count",
+    "sink_error_count",
+    "truncated_count",
+    "enqueue_error_count",
+    "degraded_reasons",
     "telemetry_status",
 })
 
@@ -95,76 +159,212 @@ def _now_ms() -> int:
 
 
 def _active_env() -> str:
-    return (
+    raw = (
         os.getenv("KALLAH_DEPLOY_ENV")
         or os.getenv("DB_DEFAULT_ENV")
         or "dev"
     ).strip().lower()
+    return raw if raw in _ALLOWED_ENVS else "dev"
+
+
+def _has_sensitive_content(value: str) -> bool:
+    if "@" in value or "?" in value or "&" in value or "=" in value or "+" in value:
+        return True
+    if _JWT_RE.search(value):
+        return True
+    if _SENSITIVE_SUBSTRING_RE.search(value):
+        return True
+    if _PURE_PHONE_DIGITS_RE.fullmatch(value):
+        return True
+    return False
+
+
+def _validate_non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+def _validate_non_negative_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0:
+        return None
+    return round(fval, 2)
+
+
+def _validate_bool(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _validate_enum(allowed: frozenset[str], *, transform: Callable[[str], str] | None = None):
+    def _validator(value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        clean = _CONTROL_RE.sub("", value).strip()
+        if transform is not None:
+            clean = transform(clean)
+        return clean if clean in allowed else None
+
+    return _validator
+
+
+def _validate_regex(pattern: re.Pattern[str], *, check_sensitive: bool = True, max_len: int = MAX_STRING_LEN):
+    def _validator(value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        if _CONTROL_RE.search(value):
+            return None
+        clean = value.strip()
+        if not clean or len(clean) > max_len:
+            return None
+        if check_sensitive and _has_sensitive_content(clean):
+            return None
+        if not pattern.fullmatch(clean):
+            return None
+        return clean
+
+    return _validator
+
+
+def resolve_route_template(url_rule: Any) -> str:
+    """Resolve a Flask url_rule object or template string into a safe route template."""
+    raw = getattr(url_rule, "rule", url_rule) if url_rule is not None else None
+    if not isinstance(raw, str):
+        return "<unmatched>"
+    clean = _CONTROL_RE.sub("", raw).strip()
+    if not clean or ".." in clean or _has_sensitive_content(clean):
+        return "<unmatched>"
+    if _ROUTE_TEMPLATE_RE.fullmatch(clean):
+        return clean
+    return "<unmatched>"
+
+
+def _validate_route_template(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if _CONTROL_RE.search(value):
+        return None
+    clean = value.strip()
+    if not clean or len(clean) > MAX_STRING_LEN or ".." in clean or _has_sensitive_content(clean):
+        return None
+    return clean if _ROUTE_TEMPLATE_RE.fullmatch(clean) else None
+
+
+FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
+    "event": _validate_regex(_SNAKE_CODE_RE, max_len=64),
+    "ts_ms": _validate_non_negative_int,
+    "env": _validate_enum(_ALLOWED_ENVS, transform=str.lower),
+    "trace_id": _validate_regex(_TRACE_ID_RE, max_len=64),
+    "request_id": _validate_regex(_REQUEST_ID_RE, max_len=64),
+    "method": _validate_enum(_ALLOWED_METHODS, transform=str.upper),
+    "route_template": _validate_route_template,
+    "status_code": _validate_non_negative_int,
+    "error_code": _validate_regex(_ERROR_CODE_RE, max_len=64),
+    "duration_ms": _validate_non_negative_float,
+    "sync_engine": _validate_enum(_ALLOWED_SYNC_ENGINES),
+    "domain": _validate_regex(_DOMAIN_RE, max_len=64),
+    "stage": _validate_regex(_SNAKE_CODE_RE, max_len=64),
+    "operation_uid": _validate_regex(_IDENTIFIER_RE, max_len=128),
+    "origin_operation_uid": _validate_regex(_IDENTIFIER_RE, max_len=128),
+    "installation_uid": _validate_regex(_IDENTIFIER_RE, max_len=128),
+    "local_seq": _validate_non_negative_int,
+    "aggregate_kind": _validate_regex(_DOMAIN_RE, max_len=64),
+    "aggregate_uid": _validate_regex(_IDENTIFIER_RE, max_len=128),
+    "request_hash": _validate_regex(_HEX_HASH_RE, check_sensitive=False, max_len=64),
+    "attempt_outcome": _validate_enum(_ALLOWED_ATTEMPT_OUTCOMES),
+    "change_seq": _validate_non_negative_int,
+    "applied_seq": _validate_non_negative_int,
+    "result_revision": _validate_non_negative_int,
+    "tx_id": _validate_regex(_TX_ID_RE, check_sensitive=False, max_len=32),
+    "tx_outcome": _validate_enum(_ALLOWED_TX_OUTCOMES),
+    "commit_confirmed": _validate_bool,
+    "r2_op": _validate_regex(_SNAKE_CODE_RE, max_len=48),
+    "r2_bucket": _validate_regex(_BUCKET_RE, max_len=63),
+    "transfer_verified": _validate_bool,
+    "object_verified": _validate_bool,
+    "peer_sqlite_committed": _validate_bool,
+    "row_count": _validate_non_negative_int,
+    "dropped_count": _validate_non_negative_int,
+    "dropped_total": _validate_non_negative_int,
+    "overflow_drop_count": _validate_non_negative_int,
+    "sink_error_count": _validate_non_negative_int,
+    "truncated_count": _validate_non_negative_int,
+    "enqueue_error_count": _validate_non_negative_int,
+    "degraded_reasons": _validate_regex(_DEGRADED_REASONS_RE, check_sensitive=False, max_len=128),
+    "telemetry_status": _validate_enum(_ALLOWED_TELEMETRY_STATUS),
+}
 
 
 def sanitize_trace_id(raw: str | None, fallback_request_id: str | None = None) -> str:
     """Validate incoming X-Kallah-Trace-Id or mint a safe trace identifier."""
-    if isinstance(raw, str):
-        candidate = _CONTROL_RE.sub("", raw.strip())
-        if _TRACE_ID_RE.fullmatch(candidate):
+    if isinstance(raw, str) and not _CONTROL_RE.search(raw):
+        candidate = raw.strip()
+        if _TRACE_ID_RE.fullmatch(candidate) and not _has_sensitive_content(candidate):
             return candidate
-    if isinstance(fallback_request_id, str):
-        clean_req = _CONTROL_RE.sub("", fallback_request_id.strip())
-        if clean_req and _TRACE_ID_RE.fullmatch(f"tr-{clean_req}"):
-            return f"tr-{clean_req}"
+    if isinstance(fallback_request_id, str) and not _CONTROL_RE.search(fallback_request_id):
+        clean_req = fallback_request_id.strip()
+        candidate = f"tr-{clean_req}"
+        if clean_req and _TRACE_ID_RE.fullmatch(candidate) and not _has_sensitive_content(candidate):
+            return candidate
     return f"tr-{secrets.token_hex(12)}"
 
 
-def _sanitize_value(value: Any) -> Any:
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return round(value, 2)
-    if isinstance(value, str):
-        clean = _CONTROL_RE.sub("", value).strip()
-        if _SENSITIVE_VALUE_RE.search(clean):
-            return "[REDACTED]"
-        if len(clean) > MAX_STRING_LEN:
-            return clean[:MAX_STRING_LEN]
-        return clean
-    return None
+def validate_field(key: str, value: Any) -> Any:
+    """Validate a single telemetry field against its strict per-field rule."""
+    validator = FIELD_VALIDATORS.get(key)
+    if validator is None or value is None:
+        return None
+    return validator(value)
 
 
 def sanitize_event(payload: dict[str, Any]) -> dict[str, Any]:
-    """Filter event dictionary strictly through ALLOWED_FIELDS and value rules."""
+    """Filter event dictionary strictly through ALLOWED_FIELDS and FIELD_VALIDATORS."""
     clean: dict[str, Any] = {}
     for key, val in payload.items():
         if key not in ALLOWED_FIELDS:
             continue
-        safe_val = _sanitize_value(val)
+        safe_val = validate_field(key, val)
         if safe_val is not None:
             clean[key] = safe_val
     return clean
 
 
-def serialize_event(payload: dict[str, Any]) -> str:
-    """Serialize an allowlisted event into a bounded UTF-8 JSON line."""
+def serialize_event_with_meta(
+    payload: dict[str, Any], *, max_bytes: int = MAX_EVENT_BYTES
+) -> tuple[str, bool]:
+    """Serialize an allowlisted event into a bounded UTF-8 JSON line.
+
+    Returns ``(json_line, was_truncated)``.
+    """
     clean = sanitize_event(payload)
     line = json.dumps(clean, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
     raw = line.encode("utf-8")
-    if len(raw) <= MAX_EVENT_BYTES:
-        return line
+    if len(raw) <= max_bytes:
+        return line, False
     minimal = {
         "event": clean.get("event", "trace_truncated"),
         "ts_ms": clean.get("ts_ms", _now_ms()),
         "trace_id": clean.get("trace_id"),
         "request_id": clean.get("request_id"),
         "operation_uid": clean.get("operation_uid"),
+        "degraded_reasons": DEGRADED_EVENT_TRUNCATED,
         "telemetry_status": "TRUNCATED",
     }
-    return json.dumps(
+    truncated_line = json.dumps(
         {k: v for k, v in minimal.items() if v is not None},
         separators=(",", ":"),
         sort_keys=True,
         ensure_ascii=True,
     )
+    return truncated_line, True
+
+
+def serialize_event(payload: dict[str, Any]) -> str:
+    """Serialize an allowlisted event into a bounded UTF-8 JSON line."""
+    line, _ = serialize_event_with_meta(payload)
+    return line
 
 
 def _default_sink(line: str) -> None:
@@ -177,20 +377,27 @@ def _default_sink(line: str) -> None:
 
 
 class AsyncTraceDispatcher:
-    """Bounded, non-blocking background dispatcher with explicit drop accounting."""
+    """Bounded, non-blocking background dispatcher with distinct degradation counters."""
 
     def __init__(
         self,
         *,
         maxsize: int = DEFAULT_QUEUE_MAXSIZE,
+        max_event_bytes: int = MAX_EVENT_BYTES,
         sink: Callable[[str], None] | None = None,
         start_worker: bool = True,
     ) -> None:
         self._maxsize = max(1, int(maxsize))
-        self._queue: queue.Queue[str | None] = queue.Queue(maxsize=self._maxsize)
+        self._max_event_bytes = max(128, int(max_event_bytes))
+        self._queue: queue.Queue[tuple[str, dict[str, Any] | None] | None] = queue.Queue(
+            maxsize=self._maxsize
+        )
         self._sink: Callable[[str], None] = sink or _default_sink
         self._lock = threading.Lock()
-        self._dropped_total = 0
+        self._overflow_drop_count = 0
+        self._sink_error_count = 0
+        self._truncated_count = 0
+        self._enqueue_error_count = 0
         self._degraded_pending = False
         self._stopped = False
         self._worker: threading.Thread | None = None
@@ -214,69 +421,171 @@ class AsyncTraceDispatcher:
             self._sink = sink or _default_sink
 
     @property
+    def overflow_drop_count(self) -> int:
+        with self._lock:
+            return self._overflow_drop_count
+
+    @property
+    def sink_error_count(self) -> int:
+        with self._lock:
+            return self._sink_error_count
+
+    @property
+    def truncated_count(self) -> int:
+        with self._lock:
+            return self._truncated_count
+
+    @property
+    def enqueue_error_count(self) -> int:
+        with self._lock:
+            return self._enqueue_error_count
+
+    @property
     def dropped_total(self) -> int:
         with self._lock:
-            return self._dropped_total
+            return (
+                self._overflow_drop_count
+                + self._sink_error_count
+                + self._enqueue_error_count
+            )
 
-    def _record_drop(self, request_state: dict[str, Any] | None) -> None:
+    def telemetry_health(self) -> dict[str, Any]:
         with self._lock:
-            self._dropped_total += 1
-            self._degraded_pending = True
-        if request_state is not None:
-            try:
-                request_state["dropped_count"] = int(request_state.get("dropped_count") or 0) + 1
-            except Exception:
-                pass
+            overflow = self._overflow_drop_count
+            sink_err = self._sink_error_count
+            truncated = self._truncated_count
+            enq_err = self._enqueue_error_count
+        reasons: list[str] = []
+        if overflow > 0:
+            reasons.append(DEGRADED_QUEUE_OVERFLOW)
+        if sink_err > 0:
+            reasons.append(DEGRADED_SINK_FAILURE)
+        if truncated > 0:
+            reasons.append(DEGRADED_EVENT_TRUNCATED)
+        if enq_err > 0:
+            reasons.append(DEGRADED_ENQUEUE_ERROR)
+        dropped = overflow + sink_err + enq_err
+        return {
+            "overflow_drop_count": overflow,
+            "sink_error_count": sink_err,
+            "truncated_count": truncated,
+            "enqueue_error_count": enq_err,
+            "dropped_total": dropped,
+            "degraded_reasons": sorted(reasons),
+            "telemetry_status": "TELEMETRY_INCOMPLETE" if reasons else "COMPLETE",
+        }
 
-    def enqueue(self, event_payload: dict[str, Any], request_state: dict[str, Any] | None = None) -> bool:
+    def _bump_request_counter(self, request_state: dict[str, Any] | None, key: str) -> None:
+        if request_state is None:
+            return
+        try:
+            lock = request_state.get("_lock")
+            if lock is not None:
+                with lock:
+                    request_state[key] = int(request_state.get(key) or 0) + 1
+            else:
+                request_state[key] = int(request_state.get(key) or 0) + 1
+        except Exception:
+            pass
+
+    def _record_overflow(self, request_state: dict[str, Any] | None) -> None:
+        with self._lock:
+            self._overflow_drop_count += 1
+            self._degraded_pending = True
+        self._bump_request_counter(request_state, "overflow_drop_count")
+
+    def _record_enqueue_error(self, request_state: dict[str, Any] | None) -> None:
+        with self._lock:
+            self._enqueue_error_count += 1
+            self._degraded_pending = True
+        self._bump_request_counter(request_state, "enqueue_error_count")
+
+    def _record_truncated(self, request_state: dict[str, Any] | None) -> None:
+        with self._lock:
+            self._truncated_count += 1
+            self._degraded_pending = True
+        self._bump_request_counter(request_state, "truncated_count")
+
+    def _record_sink_error(self, request_state: dict[str, Any] | None) -> None:
+        with self._lock:
+            self._sink_error_count += 1
+            self._degraded_pending = True
+        self._bump_request_counter(request_state, "sink_error_count")
+
+    def enqueue(
+        self,
+        event_payload: dict[str, Any],
+        request_state: dict[str, Any] | None = None,
+    ) -> bool:
         """Attempt non-blocking enqueue; never raises or blocks caller."""
         try:
-            line = serialize_event(event_payload)
+            line, was_truncated = serialize_event_with_meta(
+                event_payload, max_bytes=self._max_event_bytes
+            )
+            if was_truncated:
+                self._record_truncated(request_state)
         except Exception:
-            self._record_drop(request_state)
+            self._record_enqueue_error(request_state)
             return False
         try:
-            self._queue.put_nowait(line)
+            self._queue.put_nowait((line, request_state))
             return True
         except queue.Full:
-            self._record_drop(request_state)
+            self._record_overflow(request_state)
             return False
         except Exception:
-            self._record_drop(request_state)
+            self._record_enqueue_error(request_state)
             return False
 
-    def _emit_line(self, line: str) -> None:
+    def _emit_line(self, line: str, request_state: dict[str, Any] | None) -> None:
         try:
-            sink = self._sink
+            with self._lock:
+                sink = self._sink
             sink(line)
         except Exception:
-            with self._lock:
-                self._dropped_total += 1
-                self._degraded_pending = True
+            self._record_sink_error(request_state)
 
     def _maybe_emit_degraded_notice(self) -> None:
-        total = 0
         with self._lock:
             if not self._degraded_pending:
                 return
             self._degraded_pending = False
-            total = self._dropped_total
+            overflow = self._overflow_drop_count
+            sink_err = self._sink_error_count
+            truncated = self._truncated_count
+            enq_err = self._enqueue_error_count
+            sink = self._sink
+        reasons: list[str] = []
+        if overflow > 0:
+            reasons.append(DEGRADED_QUEUE_OVERFLOW)
+        if sink_err > 0:
+            reasons.append(DEGRADED_SINK_FAILURE)
+        if truncated > 0:
+            reasons.append(DEGRADED_EVENT_TRUNCATED)
+        if enq_err > 0:
+            reasons.append(DEGRADED_ENQUEUE_ERROR)
         notice = serialize_event({
             "event": "trace_telemetry_degraded",
             "ts_ms": _now_ms(),
             "env": _active_env(),
-            "dropped_total": total,
+            "overflow_drop_count": overflow,
+            "sink_error_count": sink_err,
+            "truncated_count": truncated,
+            "enqueue_error_count": enq_err,
+            "dropped_total": overflow + sink_err + enq_err,
+            "degraded_reasons": ",".join(sorted(reasons)) if reasons else None,
             "telemetry_status": "TELEMETRY_INCOMPLETE",
         })
         try:
-            self._sink(notice)
+            sink(notice)
         except Exception:
+            # Never infinite-loop if the sink itself is failing; count is already recorded.
             pass
 
     def _drain_loop(self) -> None:
         while True:
             try:
-                item = self._queue.get(timeout=0.1)
+                item = self._queue.get(timeout=0.05)
             except queue.Empty:
                 self._maybe_emit_degraded_notice()
                 if self._stopped:
@@ -286,7 +595,8 @@ class AsyncTraceDispatcher:
                 if item is None:
                     self._maybe_emit_degraded_notice()
                     break
-                self._emit_line(item)
+                line, req_state = item
+                self._emit_line(line, req_state)
                 if self._queue.empty():
                     self._maybe_emit_degraded_notice()
             finally:
@@ -298,10 +608,10 @@ class AsyncTraceDispatcher:
         while time.monotonic() < deadline:
             with self._lock:
                 degraded = self._degraded_pending
-            if self._queue.empty() and not degraded:
+            if self._queue.empty() and self._queue.unfinished_tasks == 0 and not degraded:
                 return True
             time.sleep(0.005)
-        return self._queue.empty()
+        return self._queue.empty() and self._queue.unfinished_tasks == 0
 
     def shutdown(self, timeout_s: float = FLUSH_TIMEOUT_SECONDS) -> None:
         self.flush(timeout_s=timeout_s)
@@ -332,6 +642,7 @@ def get_dispatcher() -> AsyncTraceDispatcher:
 def configure_dispatcher_for_tests(
     *,
     maxsize: int = DEFAULT_QUEUE_MAXSIZE,
+    max_event_bytes: int = MAX_EVENT_BYTES,
     sink: Callable[[str], None] | None = None,
     start_worker: bool = True,
 ) -> AsyncTraceDispatcher:
@@ -340,7 +651,10 @@ def configure_dispatcher_for_tests(
     with _DISPATCHER_LOCK:
         old = _DISPATCHER
         _DISPATCHER = AsyncTraceDispatcher(
-            maxsize=maxsize, sink=sink, start_worker=start_worker
+            maxsize=maxsize,
+            max_event_bytes=max_event_bytes,
+            sink=sink,
+            start_worker=start_worker,
         )
         new_disp = _DISPATCHER
     if old is not None:
@@ -365,39 +679,121 @@ def start_request_trace(
     incoming_trace_id: str | None = None,
     request_id: str | None = None,
     method: str | None = None,
-    path: str | None = None,
+    route_template: str | None = None,
 ) -> dict[str, Any]:
-    """Initialize request trace state on the current ContextVar."""
+    """Initialize request trace state on the current ContextVar with reset tokens."""
     trace_id = sanitize_trace_id(incoming_trace_id, fallback_request_id=request_id)
+    safe_route = resolve_route_template(route_template)
+    try:
+        sink_baseline = get_dispatcher().sink_error_count
+    except Exception:
+        sink_baseline = 0
     state: dict[str, Any] = {
         "trace_id": trace_id,
         "request_id": request_id,
         "started_ns": time.monotonic_ns(),
         "method": method,
-        "path": path,
+        "route_template": safe_route,
         "sync_engine": None,
         "domain": None,
-        "dropped_count": 0,
+        "overflow_drop_count": 0,
+        "sink_error_count": 0,
+        "truncated_count": 0,
+        "enqueue_error_count": 0,
+        "_sink_error_baseline": sink_baseline,
+        "_lock": threading.Lock(),
         "env": _active_env(),
     }
-    _REQUEST_STATE.set(state)
-    _OPERATION_SCOPE.set(None)
+    req_token = _REQUEST_STATE.set(state)
+    op_token = _OPERATION_SCOPE.set(None)
+    state["_tokens"] = (req_token, op_token)
     return state
+
+
+def reset_request_trace(tokens: Any = None) -> None:
+    """Restore ContextVars via their exact reset tokens; never raises."""
+    try:
+        pair = tokens
+        if isinstance(pair, dict):
+            pair = pair.get("_tokens")
+        elif pair is None:
+            current = _REQUEST_STATE.get()
+            if isinstance(current, dict):
+                pair = current.get("_tokens")
+        if isinstance(pair, tuple) and len(pair) == 2:
+            req_token, op_token = pair
+            try:
+                _OPERATION_SCOPE.reset(op_token)
+            except (ValueError, TypeError):
+                _OPERATION_SCOPE.set(None)
+            try:
+                _REQUEST_STATE.reset(req_token)
+            except (ValueError, TypeError):
+                _REQUEST_STATE.set(None)
+            return
+        _OPERATION_SCOPE.set(None)
+        _REQUEST_STATE.set(None)
+    except Exception:
+        try:
+            _OPERATION_SCOPE.set(None)
+            _REQUEST_STATE.set(None)
+        except Exception:
+            pass
+
+
+@contextmanager
+def request_trace_context(
+    *,
+    incoming_trace_id: str | None = None,
+    request_id: str | None = None,
+    method: str | None = None,
+    route_template: str | None = None,
+):
+    """Scoped request/background trace context with guaranteed ContextVar token cleanup."""
+    state = start_request_trace(
+        incoming_trace_id=incoming_trace_id,
+        request_id=request_id,
+        method=method,
+        route_template=route_template,
+    )
+    tokens = state.get("_tokens")
+    try:
+        yield state
+    finally:
+        reset_request_trace(tokens)
 
 
 def get_request_trace_state() -> dict[str, Any] | None:
     return _REQUEST_STATE.get()
 
 
+def get_operation_trace_scope() -> dict[str, Any] | None:
+    return _OPERATION_SCOPE.get()
+
+
+def set_request_route_template(url_rule: Any) -> None:
+    """Update the active request trace's normalized route template safely."""
+    try:
+        state = _REQUEST_STATE.get()
+        if state is None:
+            return
+        state["route_template"] = resolve_route_template(url_rule)
+    except Exception:
+        pass
+
+
 def tag_request_trace(*, sync_engine: str | None = None, domain: str | None = None) -> None:
     """Attach sync engine / domain tags to the active request trace state."""
-    state = _REQUEST_STATE.get()
-    if state is None:
-        return
-    if sync_engine is not None:
-        state["sync_engine"] = sync_engine
-    if domain is not None:
-        state["domain"] = domain
+    try:
+        state = _REQUEST_STATE.get()
+        if state is None:
+            return
+        if sync_engine is not None:
+            state["sync_engine"] = sync_engine
+        if domain is not None:
+            state["domain"] = domain
+    except Exception:
+        pass
 
 
 @contextmanager
@@ -417,32 +813,94 @@ def operation_trace_scope(**fields: Any):
     try:
         yield merged
     finally:
-        _OPERATION_SCOPE.reset(token)
+        try:
+            _OPERATION_SCOPE.reset(token)
+        except (ValueError, TypeError):
+            _OPERATION_SCOPE.set(parent)
 
 
 def update_operation_trace(**fields: Any) -> None:
     """Update only the currently active operation scope dict."""
-    scope = _OPERATION_SCOPE.get()
-    if scope is None:
-        return
-    for key, value in fields.items():
-        if value is not None:
-            scope[key] = value
+    try:
+        scope = _OPERATION_SCOPE.get()
+        if scope is None:
+            return
+        for key, value in fields.items():
+            if value is not None:
+                scope[key] = value
+    except Exception:
+        pass
+
+
+def _request_degradation_summary(req: dict[str, Any] | None) -> tuple[int, list[str], dict[str, int]]:
+    if req is None:
+        return 0, [], {
+            "overflow_drop_count": 0,
+            "sink_error_count": 0,
+            "truncated_count": 0,
+            "enqueue_error_count": 0,
+        }
+    lock = req.get("_lock")
+    if lock is not None:
+        with lock:
+            overflow = int(req.get("overflow_drop_count") or 0)
+            sink_err = int(req.get("sink_error_count") or 0)
+            truncated = int(req.get("truncated_count") or 0)
+            enq_err = int(req.get("enqueue_error_count") or 0)
+    else:
+        overflow = int(req.get("overflow_drop_count") or 0)
+        sink_err = int(req.get("sink_error_count") or 0)
+        truncated = int(req.get("truncated_count") or 0)
+        enq_err = int(req.get("enqueue_error_count") or 0)
+    try:
+        disp_sink_delta = max(
+            0, get_dispatcher().sink_error_count - int(req.get("_sink_error_baseline") or 0)
+        )
+        sink_err = max(sink_err, disp_sink_delta)
+    except Exception:
+        pass
+    reasons: list[str] = []
+    if overflow > 0:
+        reasons.append(DEGRADED_QUEUE_OVERFLOW)
+    if sink_err > 0:
+        reasons.append(DEGRADED_SINK_FAILURE)
+    if truncated > 0:
+        reasons.append(DEGRADED_EVENT_TRUNCATED)
+    if enq_err > 0:
+        reasons.append(DEGRADED_ENQUEUE_ERROR)
+    dropped = overflow + sink_err + enq_err
+    return dropped, sorted(reasons), {
+        "overflow_drop_count": overflow,
+        "sink_error_count": sink_err,
+        "truncated_count": truncated,
+        "enqueue_error_count": enq_err,
+    }
 
 
 def snapshot_correlation() -> dict[str, Any]:
     """Capture an immutable snapshot of request + active operation correlation."""
     snap: dict[str, Any] = {"env": _active_env()}
-    req = _REQUEST_STATE.get()
-    if req:
-        for key in ("trace_id", "request_id", "sync_engine", "domain", "method", "path", "env"):
-            if req.get(key) is not None:
-                snap[key] = req[key]
-    op = _OPERATION_SCOPE.get()
-    if op:
-        for key, value in op.items():
-            if value is not None:
-                snap[key] = value
+    try:
+        req = _REQUEST_STATE.get()
+        if req:
+            for key in (
+                "trace_id",
+                "request_id",
+                "sync_engine",
+                "domain",
+                "method",
+                "route_template",
+                "env",
+            ):
+                if req.get(key) is not None:
+                    snap[key] = req[key]
+        op = _OPERATION_SCOPE.get()
+        if op:
+            for key, value in op.items():
+                if value is not None:
+                    snap[key] = value
+    except Exception:
+        pass
     return snap
 
 
@@ -454,27 +912,51 @@ def emit_trace(event: str, **fields: Any) -> bool:
         payload.update(fields)
         payload["event"] = event
         payload.setdefault("ts_ms", _now_ms())
-        if req and int(req.get("dropped_count") or 0) > 0:
-            payload.setdefault("dropped_count", int(req["dropped_count"]))
+        dropped, reasons, counts = _request_degradation_summary(req)
+        if reasons:
+            payload.setdefault("dropped_count", dropped)
+            payload.setdefault("overflow_drop_count", counts["overflow_drop_count"])
+            payload.setdefault("sink_error_count", counts["sink_error_count"])
+            payload.setdefault("truncated_count", counts["truncated_count"])
+            payload.setdefault("enqueue_error_count", counts["enqueue_error_count"])
+            payload.setdefault("degraded_reasons", ",".join(reasons))
             payload.setdefault("telemetry_status", "TELEMETRY_INCOMPLETE")
         return get_dispatcher().enqueue(payload, request_state=req)
     except Exception:
+        try:
+            get_dispatcher()._record_enqueue_error(_REQUEST_STATE.get())
+        except Exception:
+            pass
         return False
 
 
-def finish_request_trace(*, status_code: int) -> tuple[str, int]:
-    """Emit request transport trace event and return (trace_id, dropped_count)."""
-    req = _REQUEST_STATE.get()
-    if req is None:
-        return "", 0
-    elapsed_ms = round((time.monotonic_ns() - int(req.get("started_ns") or 0)) / 1_000_000, 2)
-    dropped = int(req.get("dropped_count") or 0)
-    emit_trace(
-        "api_transport",
-        stage="response",
-        status_code=int(status_code),
-        duration_ms=elapsed_ms,
-        telemetry_status="TELEMETRY_INCOMPLETE" if dropped > 0 else "COMPLETE",
-    )
-    dropped = int(req.get("dropped_count") or 0)
-    return str(req.get("trace_id") or ""), dropped
+def finish_request_trace(*, status_code: int) -> tuple[str, int, list[str]]:
+    """Emit request transport trace event and return (trace_id, dropped_count, degraded_reasons)."""
+    try:
+        req = _REQUEST_STATE.get()
+        if req is None:
+            return "", 0, []
+        elapsed_ms = round((time.monotonic_ns() - int(req.get("started_ns") or 0)) / 1_000_000, 2)
+        dropped, reasons, counts = _request_degradation_summary(req)
+        enqueued = emit_trace(
+            "api_transport",
+            stage="response",
+            status_code=int(status_code),
+            duration_ms=elapsed_ms,
+            dropped_count=dropped if dropped > 0 else None,
+            overflow_drop_count=counts["overflow_drop_count"] if counts["overflow_drop_count"] > 0 else None,
+            sink_error_count=counts["sink_error_count"] if counts["sink_error_count"] > 0 else None,
+            truncated_count=counts["truncated_count"] if counts["truncated_count"] > 0 else None,
+            enqueue_error_count=counts["enqueue_error_count"] if counts["enqueue_error_count"] > 0 else None,
+            degraded_reasons=",".join(reasons) if reasons else None,
+            telemetry_status="TELEMETRY_INCOMPLETE" if reasons else "COMPLETE",
+        )
+        dropped, reasons, _ = _request_degradation_summary(req)
+        if not enqueued and not reasons:
+            reasons = [DEGRADED_ENQUEUE_ERROR]
+            dropped = max(dropped, 1)
+        return str(req.get("trace_id") or ""), dropped, reasons
+    except Exception:
+        req = _REQUEST_STATE.get()
+        trace_id = str(req.get("trace_id") or "") if isinstance(req, dict) else ""
+        return trace_id, 1, [DEGRADED_ENQUEUE_ERROR]

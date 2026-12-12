@@ -1,543 +1,797 @@
 diff --git a/.ai/tests/test_trace_observability.py b/.ai/tests/test_trace_observability.py
 new file mode 100644
-index 0000000..ec3b5d3
+index 0000000..28911a4
 --- /dev/null
 +++ b/.ai/tests/test_trace_observability.py
-@@ -0,0 +1,529 @@
-+"""Isolated unit and integration tests for Wave 1A trace observability.
+@@ -0,0 +1,783 @@
++"""Wave 1A trace observability unit & real Flask/SQLAlchemy integration tests.
 +
-+Run standalone (stdlib core tests work in any Python 3.10+ environment;
-+Flask/SQLAlchemy integration tests run automatically in the full API venv):
-+    python .ai/scripts/test/run_tests.py -p test_trace_observability.py -v
++Verifies:
++1. True DBAPI commit/rollback/invalidation truth (never pool checkin as proof)
++   across direct engine.begin(), explicit commits, multiple transactions on one
++   connection, commit failures, rollback failures, and connection invalidation.
++2. Flask teardown_request ContextVar token cleanup across consecutive requests,
++   exceptions, concurrent threads, and background request_trace_context scopes.
++3. Strict field-specific telemetry validation and normalized route templates
++   (preventing secrets, PII, emails, phones, JWTs, signed URLs, and raw paths
++   from entering logs even through allowlisted fields).
++4. Blanket callback and dispatcher failure isolation (diagnostics never alter
++   DB transactions or HTTP API responses).
++5. Distinct degradation accounting for QUEUE_OVERFLOW, SINK_FAILURE,
++   EVENT_TRUNCATED, and ENQUEUE_ERROR.
++6. Unchanged HTTP JSON envelopes, R2 presign-vs-verification separation, and
++   coverage across all six sync engines.
 +"""
 +from __future__ import annotations
 +
-+import importlib.util
 +import json
-+import pathlib
++import os
++import sqlite3
 +import threading
 +import time
 +import unittest
-+from contextlib import contextmanager
++from unittest.mock import patch
 +
-+try:
-+    import flask  # noqa: F401
-+    import sqlalchemy  # noqa: F401
-+    from sqlalchemy import create_engine, text
-+    from app.core import tracing
-+    _HAS_FLASK_AND_SA = True
-+except ImportError:
-+    _HAS_FLASK_AND_SA = False
-+    _tracing_path = pathlib.Path(__file__).resolve().parents[2] / "app/core/tracing.py"
-+    _spec = importlib.util.spec_from_file_location("kallah_tracing_standalone", _tracing_path)
-+    tracing = importlib.util.module_from_spec(_spec)
-+    _spec.loader.exec_module(tracing)
++from sqlalchemy import create_engine, text
++from sqlalchemy.exc import OperationalError
++from sqlalchemy.pool import StaticPool
 +
-+try:
-+    import boto3  # noqa: F401
-+    from app.integrations.r2 import wrap_r2_client
-+    _HAS_BOTO3 = True
-+except ImportError:
-+    _HAS_BOTO3 = False
++from app import create_app
++from app.core import database as db_mod
++from app.core import tracing
++from app.integrations.r2 import wrap_r2_client
 +
 +
-+class _DummyS3Client:
++def _parse_events(lines: list[str]) -> list[dict]:
++    return [json.loads(line) for line in lines]
++
++
++class _FaultySQLiteConn:
++    """Thin wrapper around a real sqlite3.Connection to inject DBAPI failures."""
++
++    def __init__(self, real_conn, *, fail_commit: bool = False, fail_rollback: bool = False):
++        self._real = real_conn
++        self.fail_commit = fail_commit
++        self.fail_rollback = fail_rollback
++
++    def commit(self):
++        if self.fail_commit:
++            raise sqlite3.OperationalError("simulated DBAPI commit failure")
++        return self._real.commit()
++
++    def rollback(self):
++        if self.fail_rollback:
++            raise sqlite3.OperationalError("simulated DBAPI rollback failure")
++        return self._real.rollback()
++
++    def __getattr__(self, name: str):
++        return getattr(self._real, name)
++
++
++class _FakeR2Client:
 +    def __init__(self, *, fail_head: bool = False):
 +        self.fail_head = fail_head
 +
 +    def generate_presigned_url(self, ClientMethod, Params=None, **kwargs):
-+        return (
-+            "https://example.r2.cloudflarestorage.com/kallah-dev/test.webp"
-+            "?X-Amz-Signature=deadbeef&X-Amz-Credential=SECRET"
-+        )
++        return "https://r2.example.invalid/bucket/obj?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIASECRET"
 +
 +    def head_object(self, **kwargs):
 +        if self.fail_head:
-+            err = RuntimeError("Not found")
-+            err.response = {"Error": {"Code": "404"}}
-+            raise err
-+        return {"ContentLength": 123, "ETag": '"abc"'}
-+
-+    def get_object(self, **kwargs):
-+        return {"Body": b"{}"}
++            raise RuntimeError("404 NotFound")
++        return {"ContentLength": 1234}
 +
 +    def put_object(self, **kwargs):
-+        return {"ETag": '"def"'}
++        return {"ETag": '"abc"'}
 +
-+    def list_objects_v2(self, **kwargs):
-+        return {"KeyCount": 0}
++    def get_object(self, **kwargs):
++        return {"Body": b"data"}
 +
 +
-+class TraceCoreUnitTests(unittest.TestCase):
++class TraceCoreAndValidationTests(unittest.TestCase):
 +    def setUp(self):
-+        self.emitted: list[dict] = []
-+        self._lock = threading.Lock()
++        self.lines: list[str] = []
++        self.lock = threading.Lock()
 +
-+        def _sink(line: str) -> None:
-+            parsed = json.loads(line)
-+            with self._lock:
-+                self.emitted.append(parsed)
++        def sink(line: str) -> None:
++            with self.lock:
++                self.lines.append(line)
 +
-+        self.dispatcher = tracing.configure_dispatcher_for_tests(
-+            maxsize=128, sink=_sink, start_worker=True
-+        )
++        self.disp = tracing.configure_dispatcher_for_tests(maxsize=128, sink=sink)
 +
 +    def tearDown(self):
-+        self.dispatcher.shutdown(timeout_s=0.2)
++        tracing.reset_request_trace()
++        self.disp.shutdown(timeout_s=0.1)
 +
-+    def _events(self) -> list[dict]:
-+        self.dispatcher.flush(timeout_s=0.5)
-+        with self._lock:
-+            return list(self.emitted)
++    def test_trace_id_sanitization_and_rejection_of_sensitive_values(self):
++        self.assertEqual(tracing.sanitize_trace_id("tr-dev-01_abc.9"), "tr-dev-01_abc.9")
++        for unsafe in (
++            "bad\r\ninjected",
++            "alice@shop.in",
++            "Bearer secret-token",
++            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
++            "9876543210",
++            "short",
++        ):
++            minted = tracing.sanitize_trace_id(unsafe, fallback_request_id="req12345678")
++            self.assertEqual(minted, "tr-req12345678", msg=f"unsafe trace_id accepted: {unsafe}")
 +
-+    def test_trace_id_sanitization_and_fallback(self):
-+        self.assertEqual(
-+            tracing.sanitize_trace_id("pos-dev-12345678"),
-+            "pos-dev-12345678",
++    def test_field_specific_validation_blocks_sensitive_values_even_in_allowlisted_fields(self):
++        event = tracing.sanitize_event({
++            "event": "sync_operation_completed",
++            "ts_ms": 1700000000000,
++            "env": "DEV",
++            "method": "post",
++            "route_template": "/api/v1/sales/<int:document_id>",
++            "path": "/api/v1/sales/999?phone=9876543210",  # forbidden key
++            "sync_engine": "business_v2",
++            "domain": "alice@customer.in",  # email in allowlisted field -> rejected
++            "operation_uid": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",  # JWT -> rejected
++            "origin_operation_uid": "Bearer topsecret123",  # bearer -> rejected
++            "installation_uid": "+919876543210",  # phone -> rejected
++            "aggregate_uid": "9876543210",  # raw 10-digit phone -> rejected
++            "aggregate_kind": "SELECT * FROM users",  # SQL -> rejected
++            "r2_bucket": "https://r2.example/?X-Amz-Signature=abc",  # signed URL -> rejected
++            "error_code": "PRAGMA key='secret'",  # SQLCipher key -> rejected
++            "request_hash": "a" * 64,  # valid hex64
++            "tx_id": "0123456789abcdef",  # valid hex tx_id
++            "local_seq": True,  # bool rejected for int field
++            "row_count": -5,  # negative rejected
++            "duration_ms": float("nan"),  # non-finite rejected
++            "commit_confirmed": "yes",  # non-bool rejected
++            "customer_name": "Secret Person",  # non-allowlisted key
++            "authorization": "Bearer abc",  # non-allowlisted key
++        })
++        self.assertEqual(event["event"], "sync_operation_completed")
++        self.assertEqual(event["env"], "dev")
++        self.assertEqual(event["method"], "POST")
++        self.assertEqual(event["route_template"], "/api/v1/sales/<int:document_id>")
++        self.assertEqual(event["request_hash"], "a" * 64)
++        self.assertEqual(event["tx_id"], "0123456789abcdef")
++        for stripped in (
++            "path", "domain", "operation_uid", "origin_operation_uid",
++            "installation_uid", "aggregate_uid", "aggregate_kind", "r2_bucket",
++            "error_code", "local_seq", "row_count", "duration_ms",
++            "commit_confirmed", "customer_name", "authorization",
++        ):
++            self.assertNotIn(stripped, event, msg=f"unsafe field leaked: {stripped}={event.get(stripped)}")
++        serialized = json.dumps(event)
++        for leak in ("alice@customer.in", "eyJhbGci", "topsecret123", "9876543210", "SELECT", "X-Amz", "PRAGMA", "Secret Person"):
++            self.assertNotIn(leak, serialized)
++
++    def test_route_template_normalization(self):
++        class _Rule:
++            def __init__(self, rule: str):
++                self.rule = rule
++
++        self.assertEqual(tracing.resolve_route_template(_Rule("/api/v1/sync/v2/commands")), "/api/v1/sync/v2/commands")
++        self.assertEqual(tracing.resolve_route_template(_Rule("/api/v1/sales/<int:doc_id>")), "/api/v1/sales/<int:doc_id>")
++        self.assertEqual(tracing.resolve_route_template(None), "<unmatched>")
++        self.assertEqual(tracing.resolve_route_template("/api/v1/users/alice@x.com"), "<unmatched>")
++        self.assertEqual(tracing.resolve_route_template("/api/v1/search?q=secret"), "<unmatched>")
++        self.assertEqual(tracing.resolve_route_template("/api/v1/../etc/passwd"), "<unmatched>")
++
++    def test_distinct_degradation_queue_overflow(self):
++        disp = tracing.configure_dispatcher_for_tests(maxsize=2, sink=lambda _: None, start_worker=False)
++        try:
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-overflow-test-1",
++                request_id="reqoverflow1",
++                method="POST",
++                route_template="/api/v1/sync/v2/commands",
++            ):
++                self.assertTrue(tracing.emit_trace("sync_operation_completed", stage="sync_v2_commands"))
++                self.assertTrue(tracing.emit_trace("sync_operation_completed", stage="sync_v2_commands"))
++                self.assertFalse(tracing.emit_trace("sync_operation_completed", stage="sync_v2_commands"))
++                trace_id, dropped, reasons = tracing.finish_request_trace(status_code=200)
++                self.assertEqual(trace_id, "tr-overflow-test-1")
++                self.assertGreaterEqual(dropped, 2)
++                self.assertEqual(reasons, [tracing.DEGRADED_QUEUE_OVERFLOW])
++            health = disp.telemetry_health()
++            self.assertGreaterEqual(health["overflow_drop_count"], 2)
++            self.assertEqual(health["sink_error_count"], 0)
++            self.assertEqual(health["truncated_count"], 0)
++            self.assertEqual(health["enqueue_error_count"], 0)
++            self.assertEqual(health["telemetry_status"], "TELEMETRY_INCOMPLETE")
++        finally:
++            disp.shutdown(timeout_s=0.05)
++
++    def test_distinct_degradation_async_sink_failure(self):
++        def broken_sink(_line: str) -> None:
++            raise RuntimeError("disk full in telemetry sink")
++
++        disp = tracing.configure_dispatcher_for_tests(maxsize=32, sink=broken_sink, start_worker=True)
++        try:
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-sinkfail-test-1",
++                request_id="reqsinkfail1",
++                method="POST",
++                route_template="/api/v1/sync/v2/commands",
++            ):
++                self.assertTrue(tracing.emit_trace("sync_operation_completed", stage="sync_v2_commands"))
++                disp.flush(timeout_s=0.25)
++                _, dropped, reasons = tracing.finish_request_trace(status_code=200)
++                disp.flush(timeout_s=0.25)
++                self.assertGreaterEqual(dropped, 1)
++                self.assertIn(tracing.DEGRADED_SINK_FAILURE, reasons)
++            health = disp.telemetry_health()
++            self.assertGreaterEqual(health["sink_error_count"], 1)
++            self.assertEqual(health["overflow_drop_count"], 0)
++            self.assertEqual(health["truncated_count"], 0)
++            self.assertEqual(health["telemetry_status"], "TELEMETRY_INCOMPLETE")
++        finally:
++            disp.shutdown(timeout_s=0.05)
++
++    def test_distinct_degradation_event_truncation(self):
++        captured: list[str] = []
++        disp = tracing.configure_dispatcher_for_tests(
++            maxsize=32, max_event_bytes=360, sink=captured.append, start_worker=True
 +        )
-+        # Rejects control characters, spaces, overly short values
-+        self.assertEqual(
-+            tracing.sanitize_trace_id("bad\r\nid", fallback_request_id="abc123def456"),
-+            "tr-abc123def456",
-+        )
-+        self.assertEqual(
-+            tracing.sanitize_trace_id("short", fallback_request_id="req999888777"),
-+            "tr-req999888777",
-+        )
-+        minted = tracing.sanitize_trace_id(None)
-+        self.assertTrue(minted.startswith("tr-"))
-+        self.assertGreaterEqual(len(minted), 12)
-+
-+    def test_strict_allowlist_and_secret_redaction_and_byte_cap(self):
-+        tracing.start_request_trace(
-+            incoming_trace_id="trace-redact-0001",
-+            request_id="req0001",
-+            method="POST",
-+            path="/api/v1/sync/v2/commands",
-+        )
-+        tracing.emit_trace(
-+            "sync_operation_completed",
-+            operation_uid="op-safe-001",
-+            # Disallowed keys MUST be dropped completely:
-+            password="super-secret-password",
-+            authorization="Bearer eyJhbGciOiJIUzI1NiJ9",
-+            customer_phone="+919999999999",
-+            signed_url="https://r2.example/kallah-dev/a.webp?X-Amz-Signature=abc",
-+            # Allowed key containing sensitive pattern MUST be redacted:
-+            error_code="Bearer secret_token_value",
-+            aggregate_uid="https://r2.example/file?X-Amz-Signature=12345",
-+        )
-+        events = self._events()
-+        self.assertEqual(len(events), 1)
-+        ev = events[0]
-+        self.assertEqual(ev["trace_id"], "trace-redact-0001")
-+        self.assertEqual(ev["operation_uid"], "op-safe-001")
-+        for forbidden in ("password", "authorization", "customer_phone", "signed_url"):
-+            self.assertNotIn(forbidden, ev)
-+        self.assertEqual(ev["error_code"], "[REDACTED]")
-+        self.assertEqual(ev["aggregate_uid"], "[REDACTED]")
-+
-+        # Verify byte cap holds even with max-length allowlisted fields
-+        huge = {k: "x" * 500 for k in tracing.ALLOWED_FIELDS if k != "ts_ms"}
-+        huge["ts_ms"] = 1700000000000
-+        serialized = tracing.serialize_event(huge)
-+        self.assertLessEqual(len(serialized.encode("utf-8")), tracing.MAX_EVENT_BYTES)
-+
-+    def test_independent_operation_correlation_across_multi_op_and_concurrent_threads(self):
-+        errors: list[Exception] = []
-+
-+        def worker(worker_idx: int):
-+            try:
-+                tracing.start_request_trace(
-+                    incoming_trace_id=f"trace-worker-{worker_idx:04d}",
-+                    request_id=f"req-{worker_idx:04d}",
-+                    method="POST",
-+                    path="/api/v1/sync/v2/commands",
++        try:
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-truncate-test-1",
++                request_id="reqtruncate1",
++                method="POST",
++                route_template="/api/v1/sync/v2/commands",
++            ):
++                tracing.emit_trace(
++                    "sync_operation_completed",
++                    stage="sync_v2_commands",
++                    sync_engine="business_v2",
++                    domain="sales_document",
++                    operation_uid="op-trunc-0001-aaaa-bbbb-cccc-dddd-eeee",
++                    installation_uid="inst-trunc-0001-aaaa-bbbb-cccc",
++                    aggregate_kind="sales_document",
++                    aggregate_uid="agg-trunc-0001-aaaa-bbbb-cccc-dddd-eeee",
++                    request_hash="b" * 64,
 +                )
-+                for seq in range(1, 5):
-+                    op_uid = f"op-w{worker_idx}-s{seq}"
-+                    with tracing.operation_trace_scope(
-+                        sync_engine="financial_v2" if seq % 2 == 0 else "business_v2",
-+                        domain="sales_document" if seq % 2 == 0 else "customer",
-+                        operation_uid=op_uid,
-+                        local_seq=seq,
-+                        aggregate_uid=f"agg-w{worker_idx}-s{seq}",
-+                    ):
-+                        time.sleep(0.002)
-+                        tracing.update_operation_trace(
-+                            attempt_outcome="REPLAYED" if seq == 3 else "APPLIED",
-+                            change_seq=worker_idx * 100 + seq,
-+                        )
-+                        tracing.emit_trace(
-+                            "sync_operation_replayed" if seq == 3 else "sync_operation_completed",
-+                            commit_confirmed=(seq != 3),
-+                        )
-+                # Outside all operation scopes: operation_uid must NOT leak
-+                snap = tracing.snapshot_correlation()
-+                self.assertNotIn("operation_uid", snap)
-+            except Exception as exc:
-+                errors.append(exc)
++                _, dropped, reasons = tracing.finish_request_trace(status_code=200)
++                self.assertEqual(dropped, 0)
++                self.assertIn(tracing.DEGRADED_EVENT_TRUNCATED, reasons)
++            disp.flush(timeout_s=0.25)
++            events = _parse_events(captured)
++            self.assertTrue(any(e.get("telemetry_status") == "TRUNCATED" for e in events))
++            transport = [e for e in events if e.get("event") == "api_transport"]
++            self.assertTrue(transport)
++            self.assertEqual(transport[0].get("telemetry_status"), "TELEMETRY_INCOMPLETE")
++            self.assertIn(tracing.DEGRADED_EVENT_TRUNCATED, transport[0].get("degraded_reasons", ""))
++            health = disp.telemetry_health()
++            self.assertGreaterEqual(health["truncated_count"], 1)
++            self.assertEqual(health["overflow_drop_count"], 0)
++            self.assertEqual(health["telemetry_status"], "TELEMETRY_INCOMPLETE")
++        finally:
++            disp.shutdown(timeout_s=0.05)
 +
-+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
++    def test_distinct_degradation_enqueue_error(self):
++        disp = tracing.configure_dispatcher_for_tests(maxsize=16, sink=lambda _: None, start_worker=True)
++        try:
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-enqerr-test-1",
++                request_id="reqenqerr001",
++                method="GET",
++                route_template="/",
++            ):
++                with patch.object(tracing, "serialize_event_with_meta", side_effect=RuntimeError("serialize boom")):
++                    self.assertFalse(tracing.emit_trace("sync_operation_completed", stage="sync_v2_commands"))
++                _, dropped, reasons = tracing.finish_request_trace(status_code=200)
++                self.assertGreaterEqual(dropped, 1)
++                self.assertIn(tracing.DEGRADED_ENQUEUE_ERROR, reasons)
++            health = disp.telemetry_health()
++            self.assertEqual(health["enqueue_error_count"], 1)
++            self.assertEqual(health["telemetry_status"], "TELEMETRY_INCOMPLETE")
++        finally:
++            disp.shutdown(timeout_s=0.05)
++
++    def test_background_and_concurrent_context_isolation(self):
++        errors: list[str] = []
++
++        def worker(idx: int) -> None:
++            tid = f"tr-bg-worker-{idx:02d}"
++            with tracing.request_trace_context(
++                incoming_trace_id=tid,
++                request_id=f"reqbg{idx:04d}",
++                method="POST",
++                route_template="/api/v1/sync/v2/commands",
++            ):
++                with tracing.operation_trace_scope(operation_uid=f"op-bg-{idx:02d}", local_seq=idx + 1):
++                    time.sleep(0.005)
++                    snap = tracing.snapshot_correlation()
++                    if snap.get("trace_id") != tid or snap.get("operation_uid") != f"op-bg-{idx:02d}":
++                        errors.append(f"mismatch in worker {idx}: {snap}")
++                    tracing.emit_trace("sync_operation_completed", stage="sync_v2_commands")
++            if tracing.get_request_trace_state() is not None or tracing.get_operation_trace_scope() is not None:
++                errors.append(f"context leaked after worker {idx}")
++
++        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
 +        for t in threads:
 +            t.start()
 +        for t in threads:
-+            t.join(timeout=5)
++            t.join()
 +        self.assertEqual(errors, [])
-+
-+        events = self._events()
-+        self.assertEqual(len(events), 16)
-+        seen_ops = set()
-+        for ev in events:
-+            op = ev["operation_uid"]
-+            seen_ops.add(op)
-+            # Every event's trace_id, aggregate_uid, and change_seq must match its own worker/seq
-+            parts = op.split("-")  # op, w<idx>, s<seq>
-+            w_idx = int(parts[1][1:])
-+            seq = int(parts[2][1:])
-+            self.assertEqual(ev["trace_id"], f"trace-worker-{w_idx:04d}")
-+            self.assertEqual(ev["aggregate_uid"], f"agg-w{w_idx}-s{seq}")
-+            self.assertEqual(ev["change_seq"], w_idx * 100 + seq)
-+            if seq == 3:
-+                self.assertEqual(ev["attempt_outcome"], "REPLAYED")
-+                self.assertEqual(ev["event"], "sync_operation_replayed")
-+            else:
-+                self.assertEqual(ev["attempt_outcome"], "APPLIED")
-+                self.assertTrue(ev["commit_confirmed"])
-+        self.assertEqual(len(seen_ops), 16)
-+
-+    def test_bounded_queue_overflow_handles_drops_explicitly_without_blocking(self):
-+        gate = threading.Event()
-+        received: list[dict] = []
-+        rec_lock = threading.Lock()
-+
-+        def slow_sink(line: str) -> None:
-+            gate.wait(timeout=1.0)
-+            with rec_lock:
-+                received.append(json.loads(line))
-+
-+        disp = tracing.configure_dispatcher_for_tests(
-+            maxsize=2, sink=slow_sink, start_worker=True
-+        )
-+        self.dispatcher = disp
-+
-+        req_state = tracing.start_request_trace(
-+            incoming_trace_id="trace-overflow-01",
-+            request_id="req-ovf",
-+            method="POST",
-+            path="/api/v1/sync/v2/commands",
-+        )
-+        started = time.monotonic()
-+        results = [tracing.emit_trace("sync_operation_completed", local_seq=i) for i in range(15)]
-+        elapsed = time.monotonic() - started
-+
-+        # Must never block caller
-+        self.assertLess(elapsed, 0.25)
-+        self.assertIn(False, results)
-+        self.assertGreater(disp.dropped_total, 0)
-+        self.assertGreater(req_state["dropped_count"], 0)
-+
-+        trace_id, dropped = tracing.finish_request_trace(status_code=200)
-+        self.assertEqual(trace_id, "trace-overflow-01")
-+        self.assertGreater(dropped, 0)
-+
-+        # Unblock worker and verify explicit trace_telemetry_degraded notice is emitted
-+        gate.set()
-+        disp.flush(timeout_s=1.0)
-+        with rec_lock:
-+            degraded = [e for e in received if e.get("event") == "trace_telemetry_degraded"]
-+        self.assertGreaterEqual(len(degraded), 1)
-+        self.assertEqual(degraded[0]["telemetry_status"], "TELEMETRY_INCOMPLETE")
-+        self.assertGreater(degraded[0]["dropped_total"], 0)
-+
-+    def test_sink_exception_is_failure_isolated(self):
-+        def broken_sink(_line: str) -> None:
-+            raise RuntimeError("disk full")
-+
-+        disp = tracing.configure_dispatcher_for_tests(
-+            maxsize=8, sink=broken_sink, start_worker=True
-+        )
-+        self.dispatcher = disp
-+        tracing.start_request_trace(incoming_trace_id="trace-broken-sink", request_id="req-bs")
-+        ok = tracing.emit_trace("api_transport", status_code=200)
-+        self.assertTrue(ok)
-+        disp.flush(timeout_s=0.5)
-+        self.assertGreaterEqual(disp.dropped_total, 1)
++        self.disp.flush(timeout_s=0.25)
++        events = _parse_events(self.lines)
++        self.assertEqual(len(events), 8)
++        self.assertEqual({e["trace_id"] for e in events}, {f"tr-bg-worker-{i:02d}" for i in range(8)})
 +
 +    def test_r2_presign_vs_object_verification_separation(self):
-+        # Test _TracedR2Client directly even when boto3 is absent by loading its class
-+        if _HAS_BOTO3:
-+            traced_ok = wrap_r2_client(_DummyS3Client(fail_head=False))
-+            traced_fail = wrap_r2_client(_DummyS3Client(fail_head=True))
-+        else:
-+            # Verify the same R2 proxy contract via AST/source load without boto3
-+            import ast
-+            import pathlib
-+            r2_path = pathlib.Path(__file__).resolve().parents[2] / "app/integrations/r2.py"
-+            source = r2_path.read_text(encoding="utf-8")
-+            tree = ast.parse(source)
-+            ns = {"time": time, "emit_trace": tracing.emit_trace}
-+            for node in tree.body:
-+                if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in (
-+                    "_r2_error_code",
-+                    "_TracedR2Client",
-+                    "wrap_r2_client",
-+                ):
-+                    mod = ast.Module(body=[node], type_ignores=[])
-+                    exec(compile(mod, str(r2_path), "exec"), ns)
-+            traced_ok = ns["wrap_r2_client"](_DummyS3Client(fail_head=False))
-+            traced_fail = ns["wrap_r2_client"](_DummyS3Client(fail_head=True))
++        client = wrap_r2_client(_FakeR2Client())
++        with tracing.request_trace_context(
++            incoming_trace_id="tr-r2-check-01",
++            request_id="reqr2check01",
++            method="POST",
++            route_template="/api/v1/media/upload-url",
++        ):
++            url = client.generate_presigned_url(
++                "put_object", Params={"Bucket": "kallah-dev-media", "Key": "catalog/products/1/a.webp"}
++            )
++            self.assertIn("X-Amz-Signature", url)
++            client.head_object(Bucket="kallah-dev-media", Key="catalog/products/1/a.webp")
++            client.put_object(Bucket="kallah-dev-media", Key="catalog/products/1/a.webp", Body=b"x")
++            client.get_object(Bucket="kallah-dev-media", Key="catalog/products/1/a.webp")
 +
-+        tracing.start_request_trace(incoming_trace_id="trace-r2-check-01", request_id="req-r2")
-+        url = traced_ok.generate_presigned_url(
-+            "put_object", Params={"Bucket": "kallah-dev", "Key": "products/1.webp"}
-+        )
-+        self.assertIn("X-Amz-Signature", url)
-+        traced_ok.head_object(Bucket="kallah-dev", Key="products/1.webp")
-+        traced_ok.put_object(Bucket="kallah-dev", Key="manifest.json", Body=b"{}")
-+        with self.assertRaises(RuntimeError):
-+            traced_fail.head_object(Bucket="kallah-dev", Key="missing.webp")
-+
-+        events = self._events()
-+        by_event = {e["event"]: e for e in events}
-+        self.assertIn("r2_presign_issued", by_event)
-+        self.assertFalse(by_event["r2_presign_issued"]["transfer_verified"])
-+        self.assertFalse(by_event["r2_presign_issued"]["object_verified"])
-+        self.assertNotIn("X-Amz-Signature", json.dumps(by_event["r2_presign_issued"]))
-+
-+        self.assertIn("r2_object_verified", by_event)
-+        self.assertTrue(by_event["r2_object_verified"]["object_verified"])
-+        self.assertFalse(by_event["r2_object_verified"]["transfer_verified"])
-+
-+        self.assertIn("r2_object_written", by_event)
-+        self.assertTrue(by_event["r2_object_written"]["object_verified"])
-+
-+        self.assertIn("r2_operation_failed", by_event)
-+        self.assertFalse(by_event["r2_operation_failed"]["object_verified"])
-+        self.assertEqual(by_event["r2_operation_failed"]["error_code"], "404")
-+
-+    def test_post_commit_truth_vs_commit_failure_vs_rollback_contract(self):
-+        # Load begin_transaction + helpers from app/core/database.py without requiring SQLAlchemy
-+        import ast
-+        import secrets
-+
-+        db_path = pathlib.Path(__file__).resolve().parents[2] / "app/core/database.py"
-+        tree = ast.parse(db_path.read_text(encoding="utf-8"))
-+        ns = {
-+            "contextmanager": contextmanager,
-+            "secrets": secrets,
-+            "time": time,
-+            "emit_trace": tracing.emit_trace,
-+            "snapshot_correlation": tracing.snapshot_correlation,
-+            "_TX_INFO_KEY": "kallah_tx",
-+            "attach_transaction_tracing": lambda _eng: None,
-+            "get_engine": lambda: None,
-+        }
-+        for node in tree.body:
-+            if isinstance(node, ast.FunctionDef) and node.name in (
-+                "_tx_duration_ms",
-+                "_emit_tx_event",
-+                "begin_transaction",
-+            ):
-+                exec(compile(ast.Module(body=[node], type_ignores=[]), str(db_path), "exec"), ns)
-+
-+        begin_transaction = ns["begin_transaction"]
-+
-+        class _Conn:
-+            def __init__(self):
-+                self.info = {}
-+
-+        class _FakeEngine:
-+            def __init__(self, *, fail_on_commit: bool = False):
-+                self.fail_on_commit = fail_on_commit
-+
-+            @contextmanager
-+            def begin(self):
-+                conn = _Conn()
-+                yield conn
-+                tx = conn.info.get("kallah_tx")
-+                if tx is not None:
-+                    tx["commit_attempted"] = True
-+                if self.fail_on_commit:
-+                    raise RuntimeError("DBAPI wire error during commit")
-+
-+        tracing.start_request_trace(incoming_trace_id="trace-db-core-01", request_id="req-dbc")
-+
-+        # 1. Clean commit -> emits db_commit_confirmed (commit_confirmed=True)
-+        with tracing.operation_trace_scope(operation_uid="op-core-commit", domain="sales_document"):
-+            with begin_transaction(_FakeEngine(fail_on_commit=False)):
-+                pass
-+
-+        # 2. Exception before commit -> emits db_rollback (commit_confirmed=False), never db_commit_confirmed
-+        with tracing.operation_trace_scope(operation_uid="op-core-rollback", domain="sales_document"):
-+            with self.assertRaises(ValueError):
-+                with begin_transaction(_FakeEngine(fail_on_commit=False)):
-+                    raise ValueError("validation failed")
-+
-+        # 3. DBAPI commit raises -> emits db_commit_failed (commit_confirmed=False), never db_commit_confirmed
-+        with tracing.operation_trace_scope(operation_uid="op-core-commit-fail", domain="sales_document"):
++        failing = wrap_r2_client(_FakeR2Client(fail_head=True))
++        with tracing.request_trace_context(
++            incoming_trace_id="tr-r2-check-02",
++            request_id="reqr2check02",
++            method="POST",
++            route_template="/api/v1/media/manifest",
++        ):
 +            with self.assertRaises(RuntimeError):
-+                with begin_transaction(_FakeEngine(fail_on_commit=True)):
-+                    pass
++                failing.head_object(Bucket="kallah-dev-media", Key="catalog/products/1/missing.webp")
 +
-+        events = self._events()
-+        ok_ev = [e for e in events if e.get("operation_uid") == "op-core-commit"]
-+        rb_ev = [e for e in events if e.get("operation_uid") == "op-core-rollback"]
-+        cf_ev = [e for e in events if e.get("operation_uid") == "op-core-commit-fail"]
-+
-+        self.assertTrue(any(e["event"] == "db_commit_confirmed" and e["commit_confirmed"] is True for e in ok_ev))
-+        self.assertTrue(any(e["event"] == "db_rollback" and e["commit_confirmed"] is False for e in rb_ev))
-+        self.assertFalse(any(e["event"] == "db_commit_confirmed" for e in rb_ev))
-+        self.assertTrue(any(e["event"] == "db_commit_failed" and e["commit_confirmed"] is False for e in cf_ev))
-+        self.assertFalse(any(e["event"] == "db_commit_confirmed" for e in cf_ev))
-+
-+    def test_peer_pull_served_distinct_from_peer_checkpoint_confirmed(self):
-+        tracing.start_request_trace(incoming_trace_id="trace-peer-0001", request_id="req-peer")
-+        tracing.emit_trace(
-+            "peer_pull_served",
-+            stage="sync_v2_changes",
-+            sync_engine="business_v2",
-+            domain="general",
-+            origin_operation_uid="op-origin-777",
-+            change_seq=42,
-+            peer_sqlite_committed=False,
-+        )
-+        tracing.emit_trace(
-+            "peer_checkpoint_confirmed",
-+            stage="sync_v2_checkpoints",
-+            sync_engine="business_v2",
-+            domain="general",
-+            applied_seq=42,
-+            commit_confirmed=True,
-+        )
-+        events = self._events()
-+        pull_ev = next(e for e in events if e["event"] == "peer_pull_served")
-+        ckpt_ev = next(e for e in events if e["event"] == "peer_checkpoint_confirmed")
-+        self.assertFalse(pull_ev["peer_sqlite_committed"])
-+        self.assertEqual(pull_ev["origin_operation_uid"], "op-origin-777")
-+        self.assertTrue(ckpt_ev["commit_confirmed"])
-+        self.assertEqual(ckpt_ev["applied_seq"], 42)
++        self.disp.flush(timeout_s=0.25)
++        raw_blob = "\n".join(self.lines)
++        self.assertNotIn("X-Amz-Signature", raw_blob)
++        self.assertNotIn("AKIASECRET", raw_blob)
++        events = _parse_events(self.lines)
++        by_name = {e["event"]: e for e in events}
++        self.assertFalse(by_name["r2_presign_issued"]["object_verified"])
++        self.assertFalse(by_name["r2_presign_issued"]["transfer_verified"])
++        self.assertTrue(by_name["r2_object_verified"]["object_verified"])
++        self.assertTrue(by_name["r2_object_written"]["object_verified"])
++        self.assertTrue(by_name["r2_object_read"]["object_verified"])
++        self.assertFalse(by_name["r2_operation_failed"]["object_verified"])
 +
 +
-+@unittest.skipUnless(_HAS_FLASK_AND_SA, "Requires Flask and SQLAlchemy runtime")
-+class TraceApiIntegrationTests(unittest.TestCase):
++class SQLAlchemyTransactionTracingIntegrationTests(unittest.TestCase):
 +    def setUp(self):
-+        self.emitted: list[dict] = []
-+        self._lock = threading.Lock()
++        self.lines: list[str] = []
++        self.lock = threading.Lock()
 +
-+        def _sink(line: str) -> None:
-+            parsed = json.loads(line)
-+            with self._lock:
-+                self.emitted.append(parsed)
++        def sink(line: str) -> None:
++            with self.lock:
++                self.lines.append(line)
 +
-+        self.dispatcher = tracing.configure_dispatcher_for_tests(
-+            maxsize=256, sink=_sink, start_worker=True
-+        )
++        self.disp = tracing.configure_dispatcher_for_tests(maxsize=256, sink=sink)
 +
 +    def tearDown(self):
-+        self.dispatcher.shutdown(timeout_s=0.2)
++        tracing.reset_request_trace()
++        self.disp.shutdown(timeout_s=0.1)
 +
 +    def _events(self) -> list[dict]:
-+        self.dispatcher.flush(timeout_s=0.5)
-+        with self._lock:
-+            return list(self.emitted)
++        self.disp.flush(timeout_s=0.25)
++        with self.lock:
++            return _parse_events(list(self.lines))
 +
-+    def test_health_and_error_preserve_json_envelope_and_echo_trace_header(self):
-+        from app import create_app
++    def test_direct_engine_begin_emits_post_commit_confirmation(self):
++        engine = create_engine("sqlite:///:memory:", poolclass=StaticPool, future=True)
++        db_mod.attach_transaction_tracing(engine)
++        try:
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-sa-direct-01",
++                request_id="reqsadirect1",
++                method="POST",
++                route_template="/api/v1/sync/v2/commands",
++            ):
++                with engine.begin() as conn:
++                    conn.execute(text("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)"))
++                    conn.execute(text("INSERT INTO items (id, val) VALUES (1, 'ok')"))
++            with engine.connect() as conn:
++                self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM items")).scalar_one(), 1)
++            commits = [e for e in self._events() if e.get("event") == "db_commit_confirmed"]
++            self.assertEqual(len(commits), 1)
++            self.assertTrue(commits[0]["commit_confirmed"])
++            self.assertEqual(commits[0]["tx_outcome"], "committed")
++            self.assertEqual(commits[0]["trace_id"], "tr-sa-direct-01")
++        finally:
++            engine.dispose()
 +
-+        app = create_app()
-+        client = app.test_client()
++    def test_explicit_commits_and_multiple_transactions_on_one_connection_before_checkin(self):
++        engine = create_engine("sqlite:///:memory:", poolclass=StaticPool, future=True)
++        db_mod.attach_transaction_tracing(engine)
++        try:
++            with engine.begin() as conn:
++                conn.execute(text("CREATE TABLE multi_tx (id INTEGER PRIMARY KEY)"))
++            self.disp.flush(timeout_s=0.2)
++            with self.lock:
++                self.lines.clear()
 +
-+        resp = client.get(
-+            "/api/v1/health",
-+            headers={tracing.TRACE_HEADER: "pos-health-trace-01"},
-+        )
-+        self.assertEqual(resp.status_code, 200)
-+        self.assertEqual(resp.headers.get(tracing.TRACE_HEADER), "pos-health-trace-01")
-+        body = resp.get_json()
-+        # JSON envelope keys MUST remain strictly unchanged
-+        self.assertEqual(set(body.keys()), {"success", "data", "request_id"})
-+        self.assertTrue(body["success"])
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-sa-multi-01",
++                request_id="reqsamulti01",
++                method="POST",
++                route_template="/api/v1/sync/v2/commands",
++            ):
++                with engine.connect() as conn:
++                    with tracing.operation_trace_scope(operation_uid="op-multi-1"):
++                        with conn.begin():
++                            conn.execute(text("INSERT INTO multi_tx (id) VALUES (1)"))
++                    # Still checked out! Verify tx #1 is ALREADY confirmed without pool checkin.
++                    ev1 = [e for e in self._events() if e.get("event") == "db_commit_confirmed"]
++                    self.assertEqual(len(ev1), 1)
++                    self.assertEqual(ev1[0]["operation_uid"], "op-multi-1")
 +
-+        err_resp = client.get(
-+            "/api/v1/nonexistent-route-xyz",
-+            headers={tracing.TRACE_HEADER: "pos-error-trace-02"},
-+        )
-+        self.assertEqual(err_resp.status_code, 404)
-+        self.assertEqual(err_resp.headers.get(tracing.TRACE_HEADER), "pos-error-trace-02")
-+        err_body = err_resp.get_json()
-+        self.assertEqual(set(err_body.keys()), {"success", "error", "request_id"})
-+        self.assertFalse(err_body["success"])
++                    with tracing.operation_trace_scope(operation_uid="op-multi-2"):
++                        with conn.begin():
++                            conn.execute(text("INSERT INTO multi_tx (id) VALUES (2)"))
++                    # Explicit commit style on same checked-out connection.
++                    with tracing.operation_trace_scope(operation_uid="op-multi-3"):
++                        conn.execute(text("INSERT INTO multi_tx (id) VALUES (3)"))
++                        conn.commit()
 +
-+    def test_real_sqlalchemy_commit_rollback_and_simulated_commit_failure(self):
-+        from app.core.database import attach_transaction_tracing, begin_transaction
++                    ev_all = [e for e in self._events() if e.get("event") == "db_commit_confirmed"]
++                    self.assertEqual(len(ev_all), 3)
++                    self.assertEqual(len({e["tx_id"] for e in ev_all}), 3)
++                    self.assertEqual(
++                        [e["operation_uid"] for e in ev_all],
++                        ["op-multi-1", "op-multi-2", "op-multi-3"],
++                    )
++            with engine.connect() as conn:
++                self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM multi_tx")).scalar_one(), 3)
++        finally:
++            engine.dispose()
 +
++    def test_commit_failure_emits_db_commit_failed_and_never_confirms(self):
++        fail_flag = {"commit": False}
++
++        def creator():
++            return _FaultySQLiteConn(sqlite3.connect(":memory:"), fail_commit=fail_flag["commit"])
++
++        engine = create_engine("sqlite://", creator=creator, future=True)
++        db_mod.attach_transaction_tracing(engine)
++        try:
++            fail_flag["commit"] = True
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-sa-commitfail",
++                request_id="reqsacomfail",
++                method="POST",
++                route_template="/api/v1/sync/v2/commands",
++            ):
++                with tracing.operation_trace_scope(operation_uid="op-commit-fail"):
++                    with self.assertRaises(OperationalError):
++                        with db_mod.begin_transaction(engine) as conn:
++                            conn.execute(text("SELECT 1"))
++            events = self._events()
++            self.assertEqual([e for e in events if e.get("event") == "db_commit_confirmed"], [])
++            failed = [e for e in events if e.get("event") == "db_commit_failed"]
++            self.assertEqual(len(failed), 1)
++            self.assertFalse(failed[0]["commit_confirmed"])
++            self.assertEqual(failed[0]["tx_outcome"], "commit_failed")
++            self.assertEqual(failed[0]["error_code"], "OperationalError")
++            self.assertEqual(failed[0]["operation_uid"], "op-commit-fail")
++        finally:
++            engine.dispose()
++
++    def test_connection_invalidation_mid_transaction_emits_invalidated_and_never_confirms(self):
 +        engine = create_engine("sqlite:///:memory:", future=True)
-+        attach_transaction_tracing(engine)
-+        with engine.begin() as conn:
-+            conn.execute(text("CREATE TABLE t_probe (id INTEGER PRIMARY KEY, val TEXT)"))
++        db_mod.attach_transaction_tracing(engine)
++        try:
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-sa-invalid-01",
++                request_id="reqsainval01",
++                method="POST",
++                route_template="/api/v1/sync/v2/commands",
++            ):
++                with tracing.operation_trace_scope(operation_uid="op-inv-1"):
++                    with engine.connect() as conn:
++                        conn.execute(text("CREATE TABLE inv_t (id INT)"))
++                        conn.execute(text("INSERT INTO inv_t VALUES (99)"))
++                        conn.invalidate()
++            events = self._events()
++            self.assertEqual([e for e in events if e.get("event") == "db_commit_confirmed"], [])
++            invalidated = [e for e in events if e.get("event") == "db_connection_invalidated"]
++            self.assertEqual(len(invalidated), 1)
++            self.assertFalse(invalidated[0]["commit_confirmed"])
++            self.assertEqual(invalidated[0]["tx_outcome"], "invalidated")
++            self.assertEqual(invalidated[0]["operation_uid"], "op-inv-1")
++        finally:
++            engine.dispose()
 +
-+        self.emitted.clear()
-+        tracing.start_request_trace(incoming_trace_id="trace-db-tx-001", request_id="req-db1")
++    def test_rollback_and_rollback_failure_recorded_accurately(self):
++        # Part A: clean rollback
++        engine = create_engine("sqlite:///:memory:", poolclass=StaticPool, future=True)
++        db_mod.attach_transaction_tracing(engine)
++        try:
++            with engine.begin() as conn:
++                conn.execute(text("CREATE TABLE rb_t (id INT)"))
++            self.disp.flush(timeout_s=0.2)
++            with self.lock:
++                self.lines.clear()
 +
-+        # 1. Successful commit -> emits db_commit_confirmed ONLY AFTER commit succeeds
-+        with tracing.operation_trace_scope(operation_uid="op-commit-ok", domain="sales_document"):
-+            with begin_transaction(engine) as conn:
-+                conn.execute(text("INSERT INTO t_probe (id, val) VALUES (1, 'ok')"))
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-sa-rollback-1",
++                request_id="reqsarollbk1",
++                method="POST",
++                route_template="/api/v1/sync/v2/commands",
++            ):
++                with tracing.operation_trace_scope(operation_uid="op-rb-clean"):
++                    with self.assertRaises(ValueError):
++                        with db_mod.begin_transaction(engine) as conn:
++                            conn.execute(text("INSERT INTO rb_t VALUES (1)"))
++                            raise ValueError("business rejection")
++            with engine.connect() as conn:
++                self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM rb_t")).scalar_one(), 0)
++            events = self._events()
++            self.assertEqual([e for e in events if e.get("event") == "db_commit_confirmed"], [])
++            rollbacks = [e for e in events if e.get("event") == "db_rollback" and e.get("operation_uid") == "op-rb-clean"]
++            self.assertEqual(len(rollbacks), 1)
++            self.assertFalse(rollbacks[0]["commit_confirmed"])
++            self.assertEqual(rollbacks[0]["tx_outcome"], "rolled_back")
++        finally:
++            engine.dispose()
 +
-+        # 2. Exception inside tx -> emits db_rollback, NEVER db_commit_confirmed
-+        with tracing.operation_trace_scope(operation_uid="op-rollback-1", domain="sales_document"):
-+            with self.assertRaises(ValueError):
-+                with begin_transaction(engine) as conn:
-+                    conn.execute(text("INSERT INTO t_probe (id, val) VALUES (2, 'bad')"))
-+                    raise ValueError("abort business rule")
++        # Part B: rollback itself fails at DBAPI layer
++        with self.lock:
++            self.lines.clear()
 +
-+        # 3. Simulated DBAPI commit failure -> emits db_commit_failed, NEVER db_commit_confirmed
-+        class _FailingCommitEngine:
-+            def __init__(self, real_engine):
-+                self._real = real_engine
++        created: list[_FaultySQLiteConn] = []
 +
-+            @contextmanager
-+            def begin(self):
-+                with self._real.connect() as conn:
-+                    conn.info["kallah_tx"] = {
-+                        "tx_id": "tx-fail-01",
-+                        "start_ns": time.monotonic_ns(),
-+                        "corr": tracing.snapshot_correlation(),
-+                        "commit_attempted": False,
-+                        "outcome": None,
-+                    }
-+                    yield conn
-+                    # Simulate SQLAlchemy commit attempt followed by DBAPI commit error
-+                    conn.info["kallah_tx"]["commit_attempted"] = True
-+                    raise RuntimeError("DBAPI commit failed on wire")
++        def failing_rb_creator():
++            conn_obj = _FaultySQLiteConn(sqlite3.connect(":memory:"), fail_rollback=False)
++            created.append(conn_obj)
++            return conn_obj
 +
-+        failing = _FailingCommitEngine(engine)
-+        setattr(failing, "_kallah_tx_tracing_attached", True)
-+        with tracing.operation_trace_scope(operation_uid="op-commit-fail", domain="sales_document"):
-+            with self.assertRaises(RuntimeError):
-+                with begin_transaction(failing):
-+                    pass
++        rb_engine = create_engine("sqlite://", creator=failing_rb_creator, future=True)
++        db_mod.attach_transaction_tracing(rb_engine)
++        try:
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-sa-rbfail-01",
++                request_id="reqsarbfail1",
++                method="POST",
++                route_template="/api/v1/sync/v2/commands",
++            ):
++                with tracing.operation_trace_scope(operation_uid="op-rb-fail"):
++                    with self.assertRaises(OperationalError):
++                        with db_mod.begin_transaction(rb_engine) as conn:
++                            conn.execute(text("SELECT 1"))
++                            for obj in created:
++                                obj.fail_rollback = True
++                            raise ValueError("trigger rollback")
++            events = self._events()
++            self.assertEqual([e for e in events if e.get("event") == "db_commit_confirmed"], [])
++            rb_failed = [e for e in events if e.get("event") == "db_rollback_failed"]
++            self.assertEqual(len(rb_failed), 1)
++            self.assertFalse(rb_failed[0]["commit_confirmed"])
++            self.assertEqual(rb_failed[0]["tx_outcome"], "rollback_failed")
++            self.assertEqual(rb_failed[0]["error_code"], "OperationalError")
++            self.assertEqual(rb_failed[0]["operation_uid"], "op-rb-fail")
++        finally:
++            rb_engine.dispose()
++
++    def test_instrumentation_callback_failures_never_alter_business_transactions(self):
++        engine = create_engine("sqlite:///:memory:", poolclass=StaticPool, future=True)
++        db_mod.attach_transaction_tracing(engine)
++        try:
++            with patch.object(db_mod, "emit_trace", side_effect=RuntimeError("telemetry boom")):
++                with patch.object(db_mod, "snapshot_correlation", side_effect=RuntimeError("corr boom")):
++                    with db_mod.begin_transaction(engine) as conn:
++                        conn.execute(text("CREATE TABLE safe_t (id INT)"))
++                        conn.execute(text("INSERT INTO safe_t VALUES (7)"))
++            with engine.connect() as conn:
++                self.assertEqual(conn.execute(text("SELECT id FROM safe_t")).scalar_one(), 7)
++        finally:
++            engine.dispose()
++
++    def test_multi_operation_correlation_across_commit_and_rollback(self):
++        engine = create_engine("sqlite:///:memory:", poolclass=StaticPool, future=True)
++        db_mod.attach_transaction_tracing(engine)
++        try:
++            with engine.begin() as conn:
++                conn.execute(text("CREATE TABLE ops_t (op TEXT PRIMARY KEY)"))
++            self.disp.flush(timeout_s=0.2)
++            with self.lock:
++                self.lines.clear()
++
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-sa-batch-01",
++                request_id="reqsabatch01",
++                method="POST",
++                route_template="/api/v1/sync/v2/commands",
++            ):
++                with tracing.operation_trace_scope(operation_uid="op-batch-1", local_seq=1):
++                    with db_mod.begin_transaction(engine) as conn:
++                        conn.execute(text("INSERT INTO ops_t VALUES ('op-batch-1')"))
++                        tracing.update_operation_trace(attempt_outcome="APPLIED", change_seq=101)
++                with tracing.operation_trace_scope(operation_uid="op-batch-2", local_seq=2):
++                    with self.assertRaises(RuntimeError):
++                        with db_mod.begin_transaction(engine) as conn:
++                            conn.execute(text("INSERT INTO ops_t VALUES ('op-batch-2')"))
++                            raise RuntimeError("conflict")
++
++            events = self._events()
++            committed = [e for e in events if e.get("event") == "db_commit_confirmed"]
++            rolled = [e for e in events if e.get("event") == "db_rollback"]
++            self.assertEqual(len(committed), 1)
++            self.assertEqual(committed[0]["operation_uid"], "op-batch-1")
++            self.assertEqual(committed[0]["change_seq"], 101)
++            self.assertEqual(committed[0]["attempt_outcome"], "APPLIED")
++            self.assertEqual(len(rolled), 1)
++            self.assertEqual(rolled[0]["operation_uid"], "op-batch-2")
++            self.assertNotIn("change_seq", rolled[0])
++        finally:
++            engine.dispose()
++
++
++class FlaskLifecycleAndContractIntegrationTests(unittest.TestCase):
++    def setUp(self):
++        self.lines: list[str] = []
++        self.lock = threading.Lock()
++
++        def sink(line: str) -> None:
++            with self.lock:
++                self.lines.append(line)
++
++        self.disp = tracing.configure_dispatcher_for_tests(maxsize=256, sink=sink)
++        self.app = create_app({"TESTING": False})
++
++        @self.app.get("/api/v1/_trace_test_boom/<int:item_id>")
++        def _boom(item_id: int):
++            raise RuntimeError(f"boom {item_id}")
++
++        self.client = self.app.test_client()
++
++    def tearDown(self):
++        tracing.reset_request_trace()
++        self.disp.shutdown(timeout_s=0.1)
++
++    def _events(self) -> list[dict]:
++        self.disp.flush(timeout_s=0.25)
++        with self.lock:
++            return _parse_events(list(self.lines))
++
++    def test_teardown_cleans_contextvars_across_consecutive_requests_and_exceptions(self):
++        # 1. Normal 200 request — JSON contract unchanged
++        r1 = self.client.get("/", headers={tracing.TRACE_HEADER: "tr-flask-seq-001"})
++        self.assertEqual(r1.status_code, 200)
++        self.assertEqual(r1.headers.get(tracing.TRACE_HEADER), "tr-flask-seq-001")
++        body1 = r1.get_json()
++        self.assertTrue(body1["success"])
++        self.assertEqual(body1["data"]["service"], "kallah-api")
++        self.assertNotIn("trace_id", body1)
++        self.assertNotIn("trace_id", body1["data"])
++        self.assertIsNone(tracing.get_request_trace_state())
++        self.assertIsNone(tracing.get_operation_trace_scope())
++
++        # 2. Unmatched 404 route containing sensitive email in raw path
++        r2 = self.client.get(
++            "/api/v1/unknown/alice@sensitive.in/9876543210",
++            headers={tracing.TRACE_HEADER: "tr-flask-seq-002"},
++        )
++        self.assertEqual(r2.status_code, 404)
++        self.assertEqual(r2.headers.get(tracing.TRACE_HEADER), "tr-flask-seq-002")
++        self.assertIsNone(tracing.get_request_trace_state())
++
++        # 3. Unhandled 500 view exception on parameterized route
++        r3 = self.client.get(
++            "/api/v1/_trace_test_boom/42",
++            headers={tracing.TRACE_HEADER: "tr-flask-seq-003"},
++        )
++        self.assertEqual(r3.status_code, 500)
++        self.assertEqual(r3.headers.get(tracing.TRACE_HEADER), "tr-flask-seq-003")
++        self.assertEqual(r3.get_json()["error"]["code"], "INTERNAL_ERROR")
++        self.assertIsNone(tracing.get_request_trace_state())
++        self.assertIsNone(tracing.get_operation_trace_scope())
++
++        # 4. Environment mismatch 409 ApiError
++        with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "dev"}):
++            r4 = self.client.get(
++                "/",
++                headers={
++                    tracing.TRACE_HEADER: "tr-flask-seq-004",
++                    "X-Kallah-Env": "prd",
++                },
++            )
++        self.assertEqual(r4.status_code, 409)
++        self.assertEqual(r4.get_json()["error"]["code"], "ENVIRONMENT_MISMATCH")
++        self.assertIsNone(tracing.get_request_trace_state())
 +
 +        events = self._events()
-+        ok_events = [e for e in events if e.get("operation_uid") == "op-commit-ok"]
-+        rb_events = [e for e in events if e.get("operation_uid") == "op-rollback-1"]
-+        cf_events = [e for e in events if e.get("operation_uid") == "op-commit-fail"]
++        raw_blob = "\n".join(self.lines)
++        self.assertNotIn("alice@sensitive.in", raw_blob)
++        self.assertNotIn("9876543210", raw_blob)
++        self.assertNotIn("/42", raw_blob)
++        transports = {e["trace_id"]: e for e in events if e.get("event") == "api_transport"}
++        self.assertEqual(transports["tr-flask-seq-001"]["route_template"], "/")
++        self.assertEqual(transports["tr-flask-seq-002"]["route_template"], "<unmatched>")
++        self.assertEqual(
++            transports["tr-flask-seq-003"]["route_template"],
++            "/api/v1/_trace_test_boom/<int:item_id>",
++        )
++        self.assertEqual(transports["tr-flask-seq-004"]["status_code"], 409)
 +
-+        self.assertTrue(any(e["event"] == "db_commit_confirmed" and e["commit_confirmed"] is True for e in ok_events))
-+        self.assertTrue(any(e["event"] == "db_rollback" and e["commit_confirmed"] is False for e in rb_events))
-+        self.assertFalse(any(e["event"] == "db_commit_confirmed" for e in rb_events))
-+        self.assertTrue(any(e["event"] == "db_commit_failed" and e["commit_confirmed"] is False for e in cf_events))
-+        self.assertFalse(any(e["event"] == "db_commit_confirmed" for e in cf_events))
++    def test_concurrent_flask_requests_keep_isolated_contextvars(self):
++        failures: list[str] = []
++
++        def call_once(idx: int) -> None:
++            tid = f"tr-conc-http-{idx:02d}"
++            client = self.app.test_client()
++            resp = client.get("/", headers={tracing.TRACE_HEADER: tid})
++            if resp.status_code != 200 or resp.headers.get(tracing.TRACE_HEADER) != tid:
++                failures.append(f"bad resp {idx}: {resp.status_code} {resp.headers.get(tracing.TRACE_HEADER)}")
++            if tracing.get_request_trace_state() is not None:
++                failures.append(f"leaked state in thread {idx}")
++
++        threads = [threading.Thread(target=call_once, args=(i,)) for i in range(8)]
++        for t in threads:
++            t.start()
++        for t in threads:
++            t.join()
++        self.assertEqual(failures, [])
++        transports = [e for e in self._events() if e.get("event") == "api_transport"]
++        self.assertEqual({e["trace_id"] for e in transports}, {f"tr-conc-http-{i:02d}" for i in range(8)})
++
++    def test_sink_failure_and_overflow_never_break_http_and_surface_degraded_headers(self):
++        # A. Sink raises on every call -> HTTP 200 still succeeds
++        disp = tracing.configure_dispatcher_for_tests(
++            maxsize=32, sink=lambda _line: (_ for _ in ()).throw(RuntimeError("sink down"))
++        )
++        try:
++            r1 = self.client.get("/", headers={tracing.TRACE_HEADER: "tr-sinkdown-001"})
++            self.assertEqual(r1.status_code, 200)
++            self.assertTrue(r1.get_json()["success"])
++            disp.flush(timeout_s=0.25)
++            self.assertGreaterEqual(disp.sink_error_count, 1)
++        finally:
++            disp.shutdown(timeout_s=0.05)
++
++        # B. Queue full -> X-Kallah-Trace-Dropped & X-Kallah-Trace-Degraded headers set, HTTP 200 intact
++        disp2 = tracing.configure_dispatcher_for_tests(maxsize=1, sink=lambda _: None, start_worker=False)
++        try:
++            disp2.enqueue({"event": "seed_fill", "ts_ms": 1})
++            r2 = self.client.get("/", headers={tracing.TRACE_HEADER: "tr-qfull-00001"})
++            self.assertEqual(r2.status_code, 200)
++            self.assertTrue(r2.get_json()["success"])
++            self.assertEqual(r2.headers.get(tracing.TRACE_HEADER), "tr-qfull-00001")
++            self.assertEqual(r2.headers.get(tracing.DROPPED_HEADER), "1")
++            self.assertEqual(r2.headers.get(tracing.DEGRADED_HEADER), tracing.DEGRADED_QUEUE_OVERFLOW)
++        finally:
++            disp2.shutdown(timeout_s=0.05)
++
++    def test_trace_routes_preserve_auth_contracts_across_all_sync_engines(self):
++        # Unauthenticated calls to sync endpoints across all 6 engines must still return 401
++        # with unchanged JSON envelope and normalized route_template in telemetry.
++        endpoints = [
++            ("GET", "/api/v1/devices/status"),
++            ("GET", "/api/v1/sync/v2/capabilities"),
++            ("GET", "/api/v1/sync/operational/policy"),
++            ("GET", "/api/v1/media/manifest"),
++            ("GET", "/api/v1/devices/branch-settings"),
++            ("GET", "/api/v1/phase1/state"),
++        ]
++        for idx, (method, path) in enumerate(endpoints):
++            tid = f"tr-engine-cov-{idx:02d}"
++            resp = self.client.open(path, method=method, headers={tracing.TRACE_HEADER: tid})
++            self.assertEqual(resp.status_code, 401, msg=f"{path} returned {resp.status_code}")
++            self.assertEqual(resp.headers.get(tracing.TRACE_HEADER), tid)
++            payload = resp.get_json()
++            self.assertFalse(payload["success"])
++            self.assertNotIn("trace_id", payload)
++            self.assertIsNone(tracing.get_request_trace_state())
++
++        transports = {e["trace_id"]: e for e in self._events() if e.get("event") == "api_transport"}
++        for idx, (_, path) in enumerate(endpoints):
++            tid = f"tr-engine-cov-{idx:02d}"
++            self.assertIn(tid, transports)
++            self.assertEqual(transports[tid]["route_template"], path)
++            self.assertEqual(transports[tid]["status_code"], 401)
 +
 +
 +if __name__ == "__main__":
 +    unittest.main()
 diff --git a/app/__init__.py b/app/__init__.py
-index 2bc4955..1ae8ff9 100644
+index 2bc4955..87a9c17 100644
 --- a/app/__init__.py
 +++ b/app/__init__.py
-@@ -1,13 +1,24 @@
+@@ -1,13 +1,28 @@
  """Publish smoke-test: activation + owner-only MySQL/R2 diagnostics."""
 +
  from __future__ import annotations
@@ -549,9 +803,13 @@ index 2bc4955..1ae8ff9 100644
 +
  from app.core.errors import register_error_handlers
 +from app.core.tracing import (
++    DEGRADED_HEADER,
 +    DROPPED_HEADER,
 +    TRACE_HEADER,
 +    finish_request_trace,
++    reset_request_trace,
++    resolve_route_template,
++    set_request_route_template,
 +    start_request_trace,
 +)
  
@@ -562,25 +820,40 @@ index 2bc4955..1ae8ff9 100644
      app = Flask(__name__)
      app.config.update(load_settings())
      if test_config:
-@@ -18,6 +29,13 @@ def create_app(test_config: dict | None = None) -> Flask:
+@@ -18,6 +33,18 @@ def create_app(test_config: dict | None = None) -> Flask:
      @app.before_request
      def request_id() -> None:
          g.request_id = secrets.token_hex(12)
-+        trace_state = start_request_trace(
-+            incoming_trace_id=request.headers.get(TRACE_HEADER),
-+            request_id=g.request_id,
-+            method=request.method,
-+            path=request.path,
-+        )
-+        g.trace_id = trace_state["trace_id"]
++        try:
++            trace_state = start_request_trace(
++                incoming_trace_id=request.headers.get(TRACE_HEADER),
++                request_id=g.request_id,
++                method=request.method,
++                route_template=resolve_route_template(request.url_rule),
++            )
++            g.trace_id = trace_state["trace_id"]
++            g._trace_tokens = trace_state.get("_tokens")
++        except Exception:
++            g.trace_id = f"tr-{g.request_id}"
++            g._trace_tokens = None
          sector = os.getenv("KALLAH_DEPLOY_ENV")
          header = request.headers.get("X-Kallah-Env")
          if sector and header is not None and header.strip().lower() != sector:
-@@ -26,14 +44,19 @@ def create_app(test_config: dict | None = None) -> Flask:
+@@ -26,14 +53,35 @@ def create_app(test_config: dict | None = None) -> Flask:
  
      @app.after_request
      def secure_headers(response):
-+        trace_id, dropped = finish_request_trace(status_code=response.status_code)
++        trace_id = g.get("trace_id", "")
++        dropped = 0
++        degraded_reasons: list[str] = []
++        try:
++            set_request_route_template(request.url_rule)
++            trace_id, dropped, degraded_reasons = finish_request_trace(
++                status_code=response.status_code
++            )
++        except Exception:
++            dropped = max(dropped, 1)
++            degraded_reasons = ["ENQUEUE_ERROR"]
          response.headers["Cache-Control"] = "no-store"
          response.headers["X-Content-Type-Options"] = "nosniff"
          response.headers["X-Frame-Options"] = "DENY"
@@ -589,21 +862,27 @@ index 2bc4955..1ae8ff9 100644
 +        response.headers[TRACE_HEADER] = trace_id or g.get("trace_id", "")
 +        if dropped > 0:
 +            response.headers[DROPPED_HEADER] = str(dropped)
++        if degraded_reasons:
++            response.headers[DEGRADED_HEADER] = ",".join(degraded_reasons)
          return response
  
++    @app.teardown_request
++    def cleanup_request_trace(_exc) -> None:
++        reset_request_trace(g.pop("_trace_tokens", None))
++
      register_error_handlers(app)
 +
      from app.modules.health.routes import blueprint as health
      from app.modules.auth.routes import blueprint as auth
      from app.modules.devices.routes import blueprint as devices
-@@ -63,4 +86,5 @@ def create_app(test_config: dict | None = None) -> Flask:
+@@ -63,4 +111,5 @@ def create_app(test_config: dict | None = None) -> Flask:
          from app.core.response import success
          return success({"service":"kallah-api","api_version":"v1",
                          "status":"running","scope":"device-activation-test"})
 +
      return app
 diff --git a/app/core/database.py b/app/core/database.py
-index 6ad57e7..d6e602a 100644
+index 6ad57e7..48adf70 100644
 --- a/app/core/database.py
 +++ b/app/core/database.py
 @@ -1,8 +1,11 @@
@@ -618,7 +897,7 @@ index 6ad57e7..d6e602a 100644
  from contextlib import contextmanager
  from functools import lru_cache
  
-@@ -11,8 +14,108 @@ from sqlalchemy import create_engine, event, text
+@@ -11,8 +14,295 @@ from sqlalchemy import create_engine, event, text
  from sqlalchemy.engine import URL
  
  from app.core.config import is_local_dev, local_db_host, local_db_tls_required, required
@@ -630,104 +909,291 @@ index 6ad57e7..d6e602a 100644
 +
 +
 +def _tx_duration_ms(tx_state: dict) -> float:
-+    return round((time.monotonic_ns() - int(tx_state.get("start_ns") or 0)) / 1_000_000, 2)
++    try:
++        return round((time.monotonic_ns() - int(tx_state.get("start_ns") or 0)) / 1_000_000, 2)
++    except Exception:
++        return 0.0
 +
 +
-+def _emit_tx_event(event_name: str, tx_state: dict, **extra) -> None:
-+    corr = dict(tx_state.get("corr") or {})
-+    corr.update(extra)
-+    emit_trace(
-+        event_name,
-+        stage="database",
-+        tx_id=tx_state.get("tx_id"),
-+        duration_ms=_tx_duration_ms(tx_state),
-+        **corr,
-+    )
++def _safe_emit_tx_event(event_name: str, tx_state: dict, **extra) -> None:
++    """Emit a transaction trace event with strict failure isolation.
++
++    Diagnostic failures MUST NEVER alter business transaction outcomes.
++    """
++    try:
++        corr = dict(tx_state.get("corr") or {})
++        corr.update(extra)
++        emit_trace(
++            event_name,
++            stage="database",
++            tx_id=tx_state.get("tx_id"),
++            duration_ms=_tx_duration_ms(tx_state),
++            **corr,
++        )
++    except Exception:
++        pass
++
++
++def _safe_refresh_corr(tx_state: dict) -> None:
++    try:
++        latest = snapshot_correlation()
++        base = dict(tx_state.get("corr") or {})
++        base.update(latest)
++        tx_state["corr"] = base
++    except Exception:
++        pass
++
++
++def _new_tx_state(*, dbapi_wrapped: bool) -> dict:
++    try:
++        corr = snapshot_correlation()
++    except Exception:
++        corr = {}
++    return {
++        "tx_id": secrets.token_hex(8),
++        "start_ns": time.monotonic_ns(),
++        "corr": corr,
++        "dbapi_wrapped": dbapi_wrapped,
++        "outcome": None,
++    }
++
++
++class _TracedDBAPIConnection:
++    """Transparent DBAPI connection proxy recording true post-DBAPI commit/rollback truth.
++
++    - ``db_commit_confirmed`` is emitted ONLY AFTER ``self._raw.commit()`` returns
++      without raising.
++    - ``db_commit_failed`` is emitted if ``self._raw.commit()`` raises, and the
++      original exception is re-raised untouched.
++    - ``db_rollback`` is emitted after ``self._raw.rollback()`` succeeds for an
++      active transaction.
++    - ``db_rollback_failed`` is emitted if ``self._raw.rollback()`` raises for an
++      active transaction, and the original exception is re-raised untouched.
++    - ``db_connection_invalidated`` is emitted if the connection is closed or
++      invalidated while a transaction has not been confirmed.
++    - Every telemetry operation is strictly failure-isolated so diagnostic errors
++      never alter DBAPI call outcomes.
++    """
++
++    def __init__(self, raw_conn, conn_rec) -> None:
++        object.__setattr__(self, "_raw", raw_conn)
++        object.__setattr__(self, "_conn_rec", conn_rec)
++
++    def _pop_active_tx(self) -> dict | None:
++        try:
++            info = getattr(self._conn_rec, "info", None)
++            if isinstance(info, dict):
++                return info.pop(_TX_INFO_KEY, None)
++        except Exception:
++            pass
++        return None
++
++    def _peek_active_tx(self) -> dict | None:
++        try:
++            info = getattr(self._conn_rec, "info", None)
++            if isinstance(info, dict):
++                return info.get(_TX_INFO_KEY)
++        except Exception:
++            pass
++        return None
++
++    def commit(self):
++        tx_state = self._peek_active_tx()
++        try:
++            result = self._raw.commit()
++        except Exception as exc:
++            try:
++                popped = self._pop_active_tx() or tx_state
++                if popped is not None and popped.get("outcome") is None:
++                    _safe_refresh_corr(popped)
++                    popped["outcome"] = "commit_failed"
++                    _safe_emit_tx_event(
++                        "db_commit_failed",
++                        popped,
++                        tx_outcome="commit_failed",
++                        commit_confirmed=False,
++                        error_code=type(exc).__name__,
++                    )
++            except Exception:
++                pass
++            raise
++        try:
++            popped = self._pop_active_tx() or tx_state
++            if popped is not None and popped.get("outcome") is None:
++                _safe_refresh_corr(popped)
++                popped["outcome"] = "committed"
++                _safe_emit_tx_event(
++                    "db_commit_confirmed",
++                    popped,
++                    tx_outcome="committed",
++                    commit_confirmed=True,
++                )
++        except Exception:
++            pass
++        return result
++
++    def rollback(self):
++        tx_state = self._peek_active_tx()
++        try:
++            result = self._raw.rollback()
++        except Exception as exc:
++            try:
++                popped = self._pop_active_tx() or tx_state
++                if popped is not None and popped.get("outcome") is None:
++                    _safe_refresh_corr(popped)
++                    popped["outcome"] = "rollback_failed"
++                    _safe_emit_tx_event(
++                        "db_rollback_failed",
++                        popped,
++                        tx_outcome="rollback_failed",
++                        commit_confirmed=False,
++                        error_code=type(exc).__name__,
++                    )
++            except Exception:
++                pass
++            raise
++        try:
++            popped = self._pop_active_tx() or tx_state
++            if popped is not None and popped.get("outcome") is None:
++                _safe_refresh_corr(popped)
++                popped["outcome"] = "rolled_back"
++                _safe_emit_tx_event(
++                    "db_rollback",
++                    popped,
++                    tx_outcome="rolled_back",
++                    commit_confirmed=False,
++                )
++        except Exception:
++            pass
++        return result
++
++    def close(self):
++        try:
++            popped = self._pop_active_tx()
++            if popped is not None and popped.get("outcome") is None:
++                _safe_refresh_corr(popped)
++                popped["outcome"] = "invalidated"
++                _safe_emit_tx_event(
++                    "db_connection_invalidated",
++                    popped,
++                    tx_outcome="invalidated",
++                    commit_confirmed=False,
++                    error_code="CONNECTION_CLOSED",
++                )
++        except Exception:
++            pass
++        return self._raw.close()
++
++    def __getattr__(self, name: str):
++        return getattr(self._raw, name)
++
++    def __setattr__(self, name: str, value):
++        return setattr(self._raw, name, value)
++
++
++def _wrap_conn_record(conn_rec, fairy=None) -> bool:
++    """Wrap a pool ConnectionRecord's DBAPI connection in-place if not yet wrapped."""
++    try:
++        if conn_rec is None:
++            return False
++        raw = getattr(conn_rec, "dbapi_connection", None)
++        if raw is None:
++            return False
++        if isinstance(raw, _TracedDBAPIConnection):
++            if fairy is not None and getattr(fairy, "dbapi_connection", None) is not raw:
++                fairy.dbapi_connection = raw
++            return True
++        wrapped = _TracedDBAPIConnection(raw, conn_rec)
++        conn_rec.dbapi_connection = wrapped
++        if fairy is not None:
++            fairy.dbapi_connection = wrapped
++        return True
++    except Exception:
++        return False
 +
 +
 +def attach_transaction_tracing(engine) -> None:
-+    """Attach transaction lifecycle listeners with post-commit completion truth.
++    """Attach failure-isolated DBAPI-level transaction lifecycle tracing to ``engine``.
 +
-+    Important: SQLAlchemy's ``commit`` event fires *before* DBAPI commit()
-+    finishes on the wire. Therefore ``commit`` only marks ``commit_attempted``;
-+    ``db_commit_confirmed`` is emitted ONLY AFTER the transaction completes
-+    cleanly without raising (either on exit from ``begin_transaction()`` /
-+    ``transaction()`` or on clean pool ``checkin`` for direct ``engine.begin()``
-+    callers). If DBAPI commit raises, ``db_commit_failed`` is emitted instead.
++    Does NOT use pool ``checkin`` as proof of commit. True commit confirmation is
++    emitted strictly after ``DBAPI.commit()`` returns without raising. Handles:
++    - Direct ``engine.begin()`` and ``begin_transaction()``
++    - Explicit ``conn.begin()`` / ``conn.commit()`` and multiple sequential
++      transactions on a single checked-out connection
++    - DBAPI commit exceptions (``db_commit_failed``)
++    - Rollbacks (``db_rollback``) and DBAPI rollback failures (``db_rollback_failed``)
++    - Connection invalidation / soft invalidation / unconfirmed close
++      (``db_connection_invalidated``)
 +    """
 +    if getattr(engine, _TRACED_ENGINES_ATTR, False):
 +        return
 +    setattr(engine, _TRACED_ENGINES_ATTR, True)
 +
++    @event.listens_for(engine, "connect")
++    def _on_connect(_dbapi_connection, connection_record):
++        _wrap_conn_record(connection_record)
++
 +    @event.listens_for(engine, "begin")
 +    def _on_begin(conn):
-+        conn.info[_TX_INFO_KEY] = {
-+            "tx_id": secrets.token_hex(8),
-+            "start_ns": time.monotonic_ns(),
-+            "corr": snapshot_correlation(),
-+            "commit_attempted": False,
-+            "outcome": None,
-+        }
++        try:
++            fairy = getattr(conn, "connection", None)
++            conn_rec = getattr(fairy, "_connection_record", None) if fairy is not None else None
++            wrapped = _wrap_conn_record(conn_rec, fairy=fairy)
++            conn.info[_TX_INFO_KEY] = _new_tx_state(dbapi_wrapped=wrapped)
++        except Exception:
++            pass
 +
 +    @event.listens_for(engine, "commit")
 +    def _on_commit(conn):
-+        tx_state = conn.info.get(_TX_INFO_KEY)
-+        if tx_state is not None:
-+            # Refresh correlation snapshot in case operation_uid/change_seq were
-+            # populated during the transaction, but DO NOT confirm commit yet.
-+            tx_state["corr"] = {**tx_state.get("corr", {}), **snapshot_correlation()}
-+            tx_state["commit_attempted"] = True
++        try:
++            tx_state = conn.info.get(_TX_INFO_KEY)
++            if tx_state is not None:
++                # Refresh correlation snapshot right before DBAPI commit() runs,
++                # capturing operation_uid/change_seq populated during the tx.
++                # NEVER mark commit_confirmed here; wait for DBAPI commit() return.
++                _safe_refresh_corr(tx_state)
++        except Exception:
++            pass
 +
 +    @event.listens_for(engine, "rollback")
 +    def _on_rollback(conn):
-+        tx_state = conn.info.pop(_TX_INFO_KEY, None)
-+        if tx_state is not None and tx_state.get("outcome") is None:
-+            tx_state["corr"] = {**tx_state.get("corr", {}), **snapshot_correlation()}
-+            tx_state["outcome"] = "rolled_back"
-+            _emit_tx_event(
-+                "db_rollback",
-+                tx_state,
-+                tx_outcome="rolled_back",
-+                commit_confirmed=False,
-+            )
++        try:
++            tx_state = conn.info.get(_TX_INFO_KEY)
++            if tx_state is not None:
++                _safe_refresh_corr(tx_state)
++        except Exception:
++            pass
 +
-+    @event.listens_for(engine, "handle_error")
-+    def _on_handle_error(exc_context):
-+        conn = getattr(exc_context, "connection", None)
-+        if conn is None:
-+            return
-+        tx_state = conn.info.get(_TX_INFO_KEY)
-+        if tx_state is not None and tx_state.get("commit_attempted") and tx_state.get("outcome") is None:
-+            tx_state["outcome"] = "commit_failed"
-+            orig = getattr(exc_context, "original_exception", None) or getattr(
-+                exc_context, "sqlalchemy_exception", None
-+            )
-+            _emit_tx_event(
-+                "db_commit_failed",
-+                tx_state,
-+                tx_outcome="commit_failed",
-+                commit_confirmed=False,
-+                error_code=type(orig).__name__ if orig is not None else "COMMIT_ERROR",
-+            )
-+            conn.info.pop(_TX_INFO_KEY, None)
++    def _handle_invalidation(_dbapi_connection, connection_record, exception):
++        try:
++            info = getattr(connection_record, "info", None)
++            if not isinstance(info, dict):
++                return
++            tx_state = info.pop(_TX_INFO_KEY, None)
++            if tx_state is not None and tx_state.get("outcome") is None:
++                _safe_refresh_corr(tx_state)
++                tx_state["outcome"] = "invalidated"
++                _safe_emit_tx_event(
++                    "db_connection_invalidated",
++                    tx_state,
++                    tx_outcome="invalidated",
++                    commit_confirmed=False,
++                    error_code=type(exception).__name__ if exception is not None else "CONNECTION_INVALIDATED",
++                )
++        except Exception:
++            pass
 +
-+    @event.listens_for(engine, "checkin")
-+    def _on_checkin(_dbapi_connection, connection_record):
-+        # Fallback for direct engine.begin() callers outside begin_transaction():
-+        # checkin runs only after commit() returned and connection closed cleanly.
-+        tx_state = connection_record.info.pop(_TX_INFO_KEY, None)
-+        if tx_state is not None and tx_state.get("commit_attempted") and tx_state.get("outcome") is None:
-+            tx_state["outcome"] = "committed"
-+            _emit_tx_event(
-+                "db_commit_confirmed",
-+                tx_state,
-+                tx_outcome="committed",
-+                commit_confirmed=True,
-+            )
++    @event.listens_for(engine, "invalidate")
++    def _on_invalidate(dbapi_connection, connection_record, exception):
++        _handle_invalidation(dbapi_connection, connection_record, exception)
++
++    @event.listens_for(engine, "soft_invalidate")
++    def _on_soft_invalidate(dbapi_connection, connection_record, exception):
++        _handle_invalidation(dbapi_connection, connection_record, exception)
  
  
  def current_db_env() -> str:
-@@ -54,7 +157,6 @@ def _get_engine_for_db(db_name: str):
+@@ -54,7 +344,6 @@ def _get_engine_for_db(db_name: str):
      tz = os.getenv("DB_TIMEZONE", "+00:00")
      if tz not in ("+00:00", "+05:30"):
          raise RuntimeError("DB_TIMEZONE must be an approved offset.")
@@ -735,7 +1201,7 @@ index 6ad57e7..d6e602a 100644
      url = URL.create(
          "mysql+pymysql",
          username=required("DB_USER"),
-@@ -102,6 +204,7 @@ def _get_engine_for_db(db_name: str):
+@@ -102,6 +391,7 @@ def _get_engine_for_db(db_name: str):
          finally:
              cursor.close()
  
@@ -743,62 +1209,20 @@ index 6ad57e7..d6e602a 100644
      return engine
  
  
-@@ -110,10 +213,64 @@ def get_engine():
+@@ -110,10 +400,22 @@ def get_engine():
      return _get_engine_for_db(_resolve_db_name(current_db_env()))
  
  
 +@contextmanager
 +def begin_transaction(engine=None):
-+    """Execute a transaction and confirm commit ONLY AFTER DBAPI commit succeeds."""
++    """Execute a transaction with DBAPI-level post-commit confirmation tracing."""
 +    target = engine if engine is not None else get_engine()
-+    attach_transaction_tracing(target)
-+    tx_state: dict | None = None
 +    try:
-+        with target.begin() as connection:
-+            tx_state = connection.info.get(_TX_INFO_KEY)
-+            if tx_state is None:
-+                tx_state = {
-+                    "tx_id": secrets.token_hex(8),
-+                    "start_ns": time.monotonic_ns(),
-+                    "corr": snapshot_correlation(),
-+                    "commit_attempted": False,
-+                    "outcome": None,
-+                }
-+                connection.info[_TX_INFO_KEY] = tx_state
-+            yield connection
-+            tx_state["corr"] = {**tx_state.get("corr", {}), **snapshot_correlation()}
-+    except Exception as exc:
-+        if tx_state is not None and tx_state.get("outcome") is None:
-+            tx_state["corr"] = {**tx_state.get("corr", {}), **snapshot_correlation()}
-+            if tx_state.get("commit_attempted"):
-+                tx_state["outcome"] = "commit_failed"
-+                _emit_tx_event(
-+                    "db_commit_failed",
-+                    tx_state,
-+                    tx_outcome="commit_failed",
-+                    commit_confirmed=False,
-+                    error_code=type(exc).__name__,
-+                )
-+            else:
-+                tx_state["outcome"] = "rolled_back"
-+                _emit_tx_event(
-+                    "db_rollback",
-+                    tx_state,
-+                    tx_outcome="rolled_back",
-+                    commit_confirmed=False,
-+                    error_code=type(exc).__name__,
-+                )
-+        raise
-+    else:
-+        # Reached ONLY AFTER target.begin().__exit__ completed DBAPI commit() cleanly.
-+        if tx_state is not None and tx_state.get("outcome") is None:
-+            tx_state["outcome"] = "committed"
-+            _emit_tx_event(
-+                "db_commit_confirmed",
-+                tx_state,
-+                tx_outcome="committed",
-+                commit_confirmed=True,
-+            )
++        attach_transaction_tracing(target)
++    except Exception:
++        pass
++    with target.begin() as connection:
++        yield connection
 +
 +
  @contextmanager
@@ -874,23 +1298,29 @@ index 3713f85..796c3a3 100644
          return failure("INTERNAL_ERROR", "Internal server error", 500)
 diff --git a/app/core/tracing.py b/app/core/tracing.py
 new file mode 100644
-index 0000000..f8d843c
+index 0000000..a09643e
 --- /dev/null
 +++ b/app/core/tracing.py
-@@ -0,0 +1,480 @@
-+"""Non-blocking, bounded, allowlist-redacted sync & request trace observability.
+@@ -0,0 +1,962 @@
++"""Non-blocking, bounded, schema-validated sync & request trace observability.
 +
 +Guarantees:
 +- Never mutates HTTP JSON response payloads (header-only propagation).
 +- Never blocks billing, sync, or database transactions (bounded async queue
 +  with drop-on-full and blanket exception isolation).
-+- Maintains independent per-operation correlation via contextvars.ContextVar
-+  across multi-operation requests, retries, replays, and concurrent threads.
-+- Explicitly surfaces dropped diagnostic events via dropped_total, rate-limited
-+  trace_telemetry_degraded records, and X-Kallah-Trace-Dropped response header
-+  so missing telemetry is never mistaken for synchronization success.
-+- Strictly redacts credentials, tokens, keys, signed URLs, SQL values, and PII
-+  through an explicit field allowlist and byte cap.
++- Restores ContextVar state strictly via token reset on Flask teardown_request
++  and request_trace_context exit across consecutive requests, exceptions,
++  concurrent threads, and background operations.
++- Uses normalized route templates (e.g. ``/api/v1/sales/<int:id>`` or
++  ``<unmatched>``) instead of raw request paths.
++- Enforces field-specific allowlist validation so secrets, tokens, emails,
++  phone numbers, signed URLs, SQL text, and PII cannot enter logs even through
++  allowlisted fields.
++- Explicitly distinguishes queue overflow, asynchronous sink failures,
++  truncated events, and enqueue/serialization errors via separate counters,
++  rate-limited ``trace_telemetry_degraded`` notices, ``X-Kallah-Trace-Dropped``,
++  and ``X-Kallah-Trace-Degraded`` headers so incomplete telemetry is never
++  represented as verified success.
 +"""
 +from __future__ import annotations
 +
@@ -899,6 +1329,7 @@ index 0000000..f8d843c
 +import contextvars
 +import json
 +import logging
++import math
 +import os
 +import queue
 +import re
@@ -910,18 +1341,70 @@ index 0000000..f8d843c
 +
 +TRACE_HEADER = "X-Kallah-Trace-Id"
 +DROPPED_HEADER = "X-Kallah-Trace-Dropped"
++DEGRADED_HEADER = "X-Kallah-Trace-Degraded"
++
++DEGRADED_QUEUE_OVERFLOW = "QUEUE_OVERFLOW"
++DEGRADED_SINK_FAILURE = "SINK_FAILURE"
++DEGRADED_EVENT_TRUNCATED = "EVENT_TRUNCATED"
++DEGRADED_ENQUEUE_ERROR = "ENQUEUE_ERROR"
 +
 +DEFAULT_QUEUE_MAXSIZE = 512
 +MAX_EVENT_BYTES = 2048
 +MAX_STRING_LEN = 128
 +FLUSH_TIMEOUT_SECONDS = 0.25
 +
-+_TRACE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{8,64}$")
 +_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-+_SENSITIVE_VALUE_RE = re.compile(
-+    r"(?i)(bearer\s+|x-amz-signature=|x-amz-credential=|pragma\s+key|"
-+    r"password\s*=|secret\s*=|https?://[^\s]*[?&]x-amz-)"
++_TRACE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{8,64}$")
++_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{4,64}$")
++_TX_ID_RE = re.compile(r"^[0-9a-f]{8,32}$")
++_HEX_HASH_RE = re.compile(r"^[0-9a-f]{16,64}$")
++_SNAKE_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
++_ERROR_CODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{1,63}$")
++_DOMAIN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
++_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
++_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,62}$")
++_ROUTE_TEMPLATE_RE = re.compile(
++    r"^(?:<unmatched>|/(?:[A-Za-z0-9._~/-]|<[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z_][A-Za-z0-9_]*)?>){0,127})$"
 +)
++_DEGRADED_REASONS_RE = re.compile(r"^[A-Z_]+(?:,[A-Z_]+)*$")
++_PURE_PHONE_DIGITS_RE = re.compile(r"^\d{10,15}$")
++_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}")
++_SENSITIVE_SUBSTRING_RE = re.compile(
++    r"(?i)(bearer\b|x-amz-|pragma\b|password|secret|apikey|api_key|"
++    r"access_key|private_key|authorization|sqlcipher|https?://|"
++    r"select\s+|insert\s+|update\s+|delete\s+|drop\s+|union\s+)"
++)
++
++_ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
++_ALLOWED_ENVS = frozenset({"dev", "tst", "prd"})
++_ALLOWED_TELEMETRY_STATUS = frozenset({"COMPLETE", "TELEMETRY_INCOMPLETE", "TRUNCATED"})
++_ALLOWED_TX_OUTCOMES = frozenset({
++    "committed",
++    "commit_failed",
++    "rolled_back",
++    "rollback_failed",
++    "invalidated",
++})
++_ALLOWED_SYNC_ENGINES = frozenset({
++    "system_sync",
++    "business_v2",
++    "legacy_v1",
++    "infrastructure_sync",
++    "media_sync",
++    "settings_sync",
++    "financial_sync",
++    "financial_phase1",
++    "financial_v2",
++})
++_ALLOWED_ATTEMPT_OUTCOMES = frozenset({
++    "APPLIED",
++    "REPLAYED",
++    "REJECTED",
++    "CONFLICT",
++    "IDEMPOTENCY_CONFLICT",
++    "SYNC_RETRY",
++    "FAILED",
++})
 +
 +ALLOWED_FIELDS = frozenset({
 +    "event",
@@ -930,7 +1413,7 @@ index 0000000..f8d843c
 +    "trace_id",
 +    "request_id",
 +    "method",
-+    "path",
++    "route_template",
 +    "status_code",
 +    "error_code",
 +    "duration_ms",
@@ -959,6 +1442,11 @@ index 0000000..f8d843c
 +    "row_count",
 +    "dropped_count",
 +    "dropped_total",
++    "overflow_drop_count",
++    "sink_error_count",
++    "truncated_count",
++    "enqueue_error_count",
++    "degraded_reasons",
 +    "telemetry_status",
 +})
 +
@@ -975,76 +1463,212 @@ index 0000000..f8d843c
 +
 +
 +def _active_env() -> str:
-+    return (
++    raw = (
 +        os.getenv("KALLAH_DEPLOY_ENV")
 +        or os.getenv("DB_DEFAULT_ENV")
 +        or "dev"
 +    ).strip().lower()
++    return raw if raw in _ALLOWED_ENVS else "dev"
++
++
++def _has_sensitive_content(value: str) -> bool:
++    if "@" in value or "?" in value or "&" in value or "=" in value or "+" in value:
++        return True
++    if _JWT_RE.search(value):
++        return True
++    if _SENSITIVE_SUBSTRING_RE.search(value):
++        return True
++    if _PURE_PHONE_DIGITS_RE.fullmatch(value):
++        return True
++    return False
++
++
++def _validate_non_negative_int(value: Any) -> int | None:
++    if isinstance(value, bool) or not isinstance(value, int):
++        return None
++    return value if value >= 0 else None
++
++
++def _validate_non_negative_float(value: Any) -> float | None:
++    if isinstance(value, bool) or not isinstance(value, (int, float)):
++        return None
++    fval = float(value)
++    if not math.isfinite(fval) or fval < 0:
++        return None
++    return round(fval, 2)
++
++
++def _validate_bool(value: Any) -> bool | None:
++    return value if isinstance(value, bool) else None
++
++
++def _validate_enum(allowed: frozenset[str], *, transform: Callable[[str], str] | None = None):
++    def _validator(value: Any) -> str | None:
++        if not isinstance(value, str):
++            return None
++        clean = _CONTROL_RE.sub("", value).strip()
++        if transform is not None:
++            clean = transform(clean)
++        return clean if clean in allowed else None
++
++    return _validator
++
++
++def _validate_regex(pattern: re.Pattern[str], *, check_sensitive: bool = True, max_len: int = MAX_STRING_LEN):
++    def _validator(value: Any) -> str | None:
++        if not isinstance(value, str):
++            return None
++        if _CONTROL_RE.search(value):
++            return None
++        clean = value.strip()
++        if not clean or len(clean) > max_len:
++            return None
++        if check_sensitive and _has_sensitive_content(clean):
++            return None
++        if not pattern.fullmatch(clean):
++            return None
++        return clean
++
++    return _validator
++
++
++def resolve_route_template(url_rule: Any) -> str:
++    """Resolve a Flask url_rule object or template string into a safe route template."""
++    raw = getattr(url_rule, "rule", url_rule) if url_rule is not None else None
++    if not isinstance(raw, str):
++        return "<unmatched>"
++    clean = _CONTROL_RE.sub("", raw).strip()
++    if not clean or ".." in clean or _has_sensitive_content(clean):
++        return "<unmatched>"
++    if _ROUTE_TEMPLATE_RE.fullmatch(clean):
++        return clean
++    return "<unmatched>"
++
++
++def _validate_route_template(value: Any) -> str | None:
++    if not isinstance(value, str):
++        return None
++    if _CONTROL_RE.search(value):
++        return None
++    clean = value.strip()
++    if not clean or len(clean) > MAX_STRING_LEN or ".." in clean or _has_sensitive_content(clean):
++        return None
++    return clean if _ROUTE_TEMPLATE_RE.fullmatch(clean) else None
++
++
++FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
++    "event": _validate_regex(_SNAKE_CODE_RE, max_len=64),
++    "ts_ms": _validate_non_negative_int,
++    "env": _validate_enum(_ALLOWED_ENVS, transform=str.lower),
++    "trace_id": _validate_regex(_TRACE_ID_RE, max_len=64),
++    "request_id": _validate_regex(_REQUEST_ID_RE, max_len=64),
++    "method": _validate_enum(_ALLOWED_METHODS, transform=str.upper),
++    "route_template": _validate_route_template,
++    "status_code": _validate_non_negative_int,
++    "error_code": _validate_regex(_ERROR_CODE_RE, max_len=64),
++    "duration_ms": _validate_non_negative_float,
++    "sync_engine": _validate_enum(_ALLOWED_SYNC_ENGINES),
++    "domain": _validate_regex(_DOMAIN_RE, max_len=64),
++    "stage": _validate_regex(_SNAKE_CODE_RE, max_len=64),
++    "operation_uid": _validate_regex(_IDENTIFIER_RE, max_len=128),
++    "origin_operation_uid": _validate_regex(_IDENTIFIER_RE, max_len=128),
++    "installation_uid": _validate_regex(_IDENTIFIER_RE, max_len=128),
++    "local_seq": _validate_non_negative_int,
++    "aggregate_kind": _validate_regex(_DOMAIN_RE, max_len=64),
++    "aggregate_uid": _validate_regex(_IDENTIFIER_RE, max_len=128),
++    "request_hash": _validate_regex(_HEX_HASH_RE, check_sensitive=False, max_len=64),
++    "attempt_outcome": _validate_enum(_ALLOWED_ATTEMPT_OUTCOMES),
++    "change_seq": _validate_non_negative_int,
++    "applied_seq": _validate_non_negative_int,
++    "result_revision": _validate_non_negative_int,
++    "tx_id": _validate_regex(_TX_ID_RE, check_sensitive=False, max_len=32),
++    "tx_outcome": _validate_enum(_ALLOWED_TX_OUTCOMES),
++    "commit_confirmed": _validate_bool,
++    "r2_op": _validate_regex(_SNAKE_CODE_RE, max_len=48),
++    "r2_bucket": _validate_regex(_BUCKET_RE, max_len=63),
++    "transfer_verified": _validate_bool,
++    "object_verified": _validate_bool,
++    "peer_sqlite_committed": _validate_bool,
++    "row_count": _validate_non_negative_int,
++    "dropped_count": _validate_non_negative_int,
++    "dropped_total": _validate_non_negative_int,
++    "overflow_drop_count": _validate_non_negative_int,
++    "sink_error_count": _validate_non_negative_int,
++    "truncated_count": _validate_non_negative_int,
++    "enqueue_error_count": _validate_non_negative_int,
++    "degraded_reasons": _validate_regex(_DEGRADED_REASONS_RE, check_sensitive=False, max_len=128),
++    "telemetry_status": _validate_enum(_ALLOWED_TELEMETRY_STATUS),
++}
 +
 +
 +def sanitize_trace_id(raw: str | None, fallback_request_id: str | None = None) -> str:
 +    """Validate incoming X-Kallah-Trace-Id or mint a safe trace identifier."""
-+    if isinstance(raw, str):
-+        candidate = _CONTROL_RE.sub("", raw.strip())
-+        if _TRACE_ID_RE.fullmatch(candidate):
++    if isinstance(raw, str) and not _CONTROL_RE.search(raw):
++        candidate = raw.strip()
++        if _TRACE_ID_RE.fullmatch(candidate) and not _has_sensitive_content(candidate):
 +            return candidate
-+    if isinstance(fallback_request_id, str):
-+        clean_req = _CONTROL_RE.sub("", fallback_request_id.strip())
-+        if clean_req and _TRACE_ID_RE.fullmatch(f"tr-{clean_req}"):
-+            return f"tr-{clean_req}"
++    if isinstance(fallback_request_id, str) and not _CONTROL_RE.search(fallback_request_id):
++        clean_req = fallback_request_id.strip()
++        candidate = f"tr-{clean_req}"
++        if clean_req and _TRACE_ID_RE.fullmatch(candidate) and not _has_sensitive_content(candidate):
++            return candidate
 +    return f"tr-{secrets.token_hex(12)}"
 +
 +
-+def _sanitize_value(value: Any) -> Any:
-+    if value is None or isinstance(value, bool):
-+        return value
-+    if isinstance(value, int):
-+        return value
-+    if isinstance(value, float):
-+        return round(value, 2)
-+    if isinstance(value, str):
-+        clean = _CONTROL_RE.sub("", value).strip()
-+        if _SENSITIVE_VALUE_RE.search(clean):
-+            return "[REDACTED]"
-+        if len(clean) > MAX_STRING_LEN:
-+            return clean[:MAX_STRING_LEN]
-+        return clean
-+    return None
++def validate_field(key: str, value: Any) -> Any:
++    """Validate a single telemetry field against its strict per-field rule."""
++    validator = FIELD_VALIDATORS.get(key)
++    if validator is None or value is None:
++        return None
++    return validator(value)
 +
 +
 +def sanitize_event(payload: dict[str, Any]) -> dict[str, Any]:
-+    """Filter event dictionary strictly through ALLOWED_FIELDS and value rules."""
++    """Filter event dictionary strictly through ALLOWED_FIELDS and FIELD_VALIDATORS."""
 +    clean: dict[str, Any] = {}
 +    for key, val in payload.items():
 +        if key not in ALLOWED_FIELDS:
 +            continue
-+        safe_val = _sanitize_value(val)
++        safe_val = validate_field(key, val)
 +        if safe_val is not None:
 +            clean[key] = safe_val
 +    return clean
 +
 +
-+def serialize_event(payload: dict[str, Any]) -> str:
-+    """Serialize an allowlisted event into a bounded UTF-8 JSON line."""
++def serialize_event_with_meta(
++    payload: dict[str, Any], *, max_bytes: int = MAX_EVENT_BYTES
++) -> tuple[str, bool]:
++    """Serialize an allowlisted event into a bounded UTF-8 JSON line.
++
++    Returns ``(json_line, was_truncated)``.
++    """
 +    clean = sanitize_event(payload)
 +    line = json.dumps(clean, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
 +    raw = line.encode("utf-8")
-+    if len(raw) <= MAX_EVENT_BYTES:
-+        return line
++    if len(raw) <= max_bytes:
++        return line, False
 +    minimal = {
 +        "event": clean.get("event", "trace_truncated"),
 +        "ts_ms": clean.get("ts_ms", _now_ms()),
 +        "trace_id": clean.get("trace_id"),
 +        "request_id": clean.get("request_id"),
 +        "operation_uid": clean.get("operation_uid"),
++        "degraded_reasons": DEGRADED_EVENT_TRUNCATED,
 +        "telemetry_status": "TRUNCATED",
 +    }
-+    return json.dumps(
++    truncated_line = json.dumps(
 +        {k: v for k, v in minimal.items() if v is not None},
 +        separators=(",", ":"),
 +        sort_keys=True,
 +        ensure_ascii=True,
 +    )
++    return truncated_line, True
++
++
++def serialize_event(payload: dict[str, Any]) -> str:
++    """Serialize an allowlisted event into a bounded UTF-8 JSON line."""
++    line, _ = serialize_event_with_meta(payload)
++    return line
 +
 +
 +def _default_sink(line: str) -> None:
@@ -1057,20 +1681,27 @@ index 0000000..f8d843c
 +
 +
 +class AsyncTraceDispatcher:
-+    """Bounded, non-blocking background dispatcher with explicit drop accounting."""
++    """Bounded, non-blocking background dispatcher with distinct degradation counters."""
 +
 +    def __init__(
 +        self,
 +        *,
 +        maxsize: int = DEFAULT_QUEUE_MAXSIZE,
++        max_event_bytes: int = MAX_EVENT_BYTES,
 +        sink: Callable[[str], None] | None = None,
 +        start_worker: bool = True,
 +    ) -> None:
 +        self._maxsize = max(1, int(maxsize))
-+        self._queue: queue.Queue[str | None] = queue.Queue(maxsize=self._maxsize)
++        self._max_event_bytes = max(128, int(max_event_bytes))
++        self._queue: queue.Queue[tuple[str, dict[str, Any] | None] | None] = queue.Queue(
++            maxsize=self._maxsize
++        )
 +        self._sink: Callable[[str], None] = sink or _default_sink
 +        self._lock = threading.Lock()
-+        self._dropped_total = 0
++        self._overflow_drop_count = 0
++        self._sink_error_count = 0
++        self._truncated_count = 0
++        self._enqueue_error_count = 0
 +        self._degraded_pending = False
 +        self._stopped = False
 +        self._worker: threading.Thread | None = None
@@ -1094,69 +1725,171 @@ index 0000000..f8d843c
 +            self._sink = sink or _default_sink
 +
 +    @property
++    def overflow_drop_count(self) -> int:
++        with self._lock:
++            return self._overflow_drop_count
++
++    @property
++    def sink_error_count(self) -> int:
++        with self._lock:
++            return self._sink_error_count
++
++    @property
++    def truncated_count(self) -> int:
++        with self._lock:
++            return self._truncated_count
++
++    @property
++    def enqueue_error_count(self) -> int:
++        with self._lock:
++            return self._enqueue_error_count
++
++    @property
 +    def dropped_total(self) -> int:
 +        with self._lock:
-+            return self._dropped_total
++            return (
++                self._overflow_drop_count
++                + self._sink_error_count
++                + self._enqueue_error_count
++            )
 +
-+    def _record_drop(self, request_state: dict[str, Any] | None) -> None:
++    def telemetry_health(self) -> dict[str, Any]:
 +        with self._lock:
-+            self._dropped_total += 1
-+            self._degraded_pending = True
-+        if request_state is not None:
-+            try:
-+                request_state["dropped_count"] = int(request_state.get("dropped_count") or 0) + 1
-+            except Exception:
-+                pass
++            overflow = self._overflow_drop_count
++            sink_err = self._sink_error_count
++            truncated = self._truncated_count
++            enq_err = self._enqueue_error_count
++        reasons: list[str] = []
++        if overflow > 0:
++            reasons.append(DEGRADED_QUEUE_OVERFLOW)
++        if sink_err > 0:
++            reasons.append(DEGRADED_SINK_FAILURE)
++        if truncated > 0:
++            reasons.append(DEGRADED_EVENT_TRUNCATED)
++        if enq_err > 0:
++            reasons.append(DEGRADED_ENQUEUE_ERROR)
++        dropped = overflow + sink_err + enq_err
++        return {
++            "overflow_drop_count": overflow,
++            "sink_error_count": sink_err,
++            "truncated_count": truncated,
++            "enqueue_error_count": enq_err,
++            "dropped_total": dropped,
++            "degraded_reasons": sorted(reasons),
++            "telemetry_status": "TELEMETRY_INCOMPLETE" if reasons else "COMPLETE",
++        }
 +
-+    def enqueue(self, event_payload: dict[str, Any], request_state: dict[str, Any] | None = None) -> bool:
++    def _bump_request_counter(self, request_state: dict[str, Any] | None, key: str) -> None:
++        if request_state is None:
++            return
++        try:
++            lock = request_state.get("_lock")
++            if lock is not None:
++                with lock:
++                    request_state[key] = int(request_state.get(key) or 0) + 1
++            else:
++                request_state[key] = int(request_state.get(key) or 0) + 1
++        except Exception:
++            pass
++
++    def _record_overflow(self, request_state: dict[str, Any] | None) -> None:
++        with self._lock:
++            self._overflow_drop_count += 1
++            self._degraded_pending = True
++        self._bump_request_counter(request_state, "overflow_drop_count")
++
++    def _record_enqueue_error(self, request_state: dict[str, Any] | None) -> None:
++        with self._lock:
++            self._enqueue_error_count += 1
++            self._degraded_pending = True
++        self._bump_request_counter(request_state, "enqueue_error_count")
++
++    def _record_truncated(self, request_state: dict[str, Any] | None) -> None:
++        with self._lock:
++            self._truncated_count += 1
++            self._degraded_pending = True
++        self._bump_request_counter(request_state, "truncated_count")
++
++    def _record_sink_error(self, request_state: dict[str, Any] | None) -> None:
++        with self._lock:
++            self._sink_error_count += 1
++            self._degraded_pending = True
++        self._bump_request_counter(request_state, "sink_error_count")
++
++    def enqueue(
++        self,
++        event_payload: dict[str, Any],
++        request_state: dict[str, Any] | None = None,
++    ) -> bool:
 +        """Attempt non-blocking enqueue; never raises or blocks caller."""
 +        try:
-+            line = serialize_event(event_payload)
++            line, was_truncated = serialize_event_with_meta(
++                event_payload, max_bytes=self._max_event_bytes
++            )
++            if was_truncated:
++                self._record_truncated(request_state)
 +        except Exception:
-+            self._record_drop(request_state)
++            self._record_enqueue_error(request_state)
 +            return False
 +        try:
-+            self._queue.put_nowait(line)
++            self._queue.put_nowait((line, request_state))
 +            return True
 +        except queue.Full:
-+            self._record_drop(request_state)
++            self._record_overflow(request_state)
 +            return False
 +        except Exception:
-+            self._record_drop(request_state)
++            self._record_enqueue_error(request_state)
 +            return False
 +
-+    def _emit_line(self, line: str) -> None:
++    def _emit_line(self, line: str, request_state: dict[str, Any] | None) -> None:
 +        try:
-+            sink = self._sink
++            with self._lock:
++                sink = self._sink
 +            sink(line)
 +        except Exception:
-+            with self._lock:
-+                self._dropped_total += 1
-+                self._degraded_pending = True
++            self._record_sink_error(request_state)
 +
 +    def _maybe_emit_degraded_notice(self) -> None:
-+        total = 0
 +        with self._lock:
 +            if not self._degraded_pending:
 +                return
 +            self._degraded_pending = False
-+            total = self._dropped_total
++            overflow = self._overflow_drop_count
++            sink_err = self._sink_error_count
++            truncated = self._truncated_count
++            enq_err = self._enqueue_error_count
++            sink = self._sink
++        reasons: list[str] = []
++        if overflow > 0:
++            reasons.append(DEGRADED_QUEUE_OVERFLOW)
++        if sink_err > 0:
++            reasons.append(DEGRADED_SINK_FAILURE)
++        if truncated > 0:
++            reasons.append(DEGRADED_EVENT_TRUNCATED)
++        if enq_err > 0:
++            reasons.append(DEGRADED_ENQUEUE_ERROR)
 +        notice = serialize_event({
 +            "event": "trace_telemetry_degraded",
 +            "ts_ms": _now_ms(),
 +            "env": _active_env(),
-+            "dropped_total": total,
++            "overflow_drop_count": overflow,
++            "sink_error_count": sink_err,
++            "truncated_count": truncated,
++            "enqueue_error_count": enq_err,
++            "dropped_total": overflow + sink_err + enq_err,
++            "degraded_reasons": ",".join(sorted(reasons)) if reasons else None,
 +            "telemetry_status": "TELEMETRY_INCOMPLETE",
 +        })
 +        try:
-+            self._sink(notice)
++            sink(notice)
 +        except Exception:
++            # Never infinite-loop if the sink itself is failing; count is already recorded.
 +            pass
 +
 +    def _drain_loop(self) -> None:
 +        while True:
 +            try:
-+                item = self._queue.get(timeout=0.1)
++                item = self._queue.get(timeout=0.05)
 +            except queue.Empty:
 +                self._maybe_emit_degraded_notice()
 +                if self._stopped:
@@ -1166,7 +1899,8 @@ index 0000000..f8d843c
 +                if item is None:
 +                    self._maybe_emit_degraded_notice()
 +                    break
-+                self._emit_line(item)
++                line, req_state = item
++                self._emit_line(line, req_state)
 +                if self._queue.empty():
 +                    self._maybe_emit_degraded_notice()
 +            finally:
@@ -1178,10 +1912,10 @@ index 0000000..f8d843c
 +        while time.monotonic() < deadline:
 +            with self._lock:
 +                degraded = self._degraded_pending
-+            if self._queue.empty() and not degraded:
++            if self._queue.empty() and self._queue.unfinished_tasks == 0 and not degraded:
 +                return True
 +            time.sleep(0.005)
-+        return self._queue.empty()
++        return self._queue.empty() and self._queue.unfinished_tasks == 0
 +
 +    def shutdown(self, timeout_s: float = FLUSH_TIMEOUT_SECONDS) -> None:
 +        self.flush(timeout_s=timeout_s)
@@ -1212,6 +1946,7 @@ index 0000000..f8d843c
 +def configure_dispatcher_for_tests(
 +    *,
 +    maxsize: int = DEFAULT_QUEUE_MAXSIZE,
++    max_event_bytes: int = MAX_EVENT_BYTES,
 +    sink: Callable[[str], None] | None = None,
 +    start_worker: bool = True,
 +) -> AsyncTraceDispatcher:
@@ -1220,7 +1955,10 @@ index 0000000..f8d843c
 +    with _DISPATCHER_LOCK:
 +        old = _DISPATCHER
 +        _DISPATCHER = AsyncTraceDispatcher(
-+            maxsize=maxsize, sink=sink, start_worker=start_worker
++            maxsize=maxsize,
++            max_event_bytes=max_event_bytes,
++            sink=sink,
++            start_worker=start_worker,
 +        )
 +        new_disp = _DISPATCHER
 +    if old is not None:
@@ -1245,39 +1983,121 @@ index 0000000..f8d843c
 +    incoming_trace_id: str | None = None,
 +    request_id: str | None = None,
 +    method: str | None = None,
-+    path: str | None = None,
++    route_template: str | None = None,
 +) -> dict[str, Any]:
-+    """Initialize request trace state on the current ContextVar."""
++    """Initialize request trace state on the current ContextVar with reset tokens."""
 +    trace_id = sanitize_trace_id(incoming_trace_id, fallback_request_id=request_id)
++    safe_route = resolve_route_template(route_template)
++    try:
++        sink_baseline = get_dispatcher().sink_error_count
++    except Exception:
++        sink_baseline = 0
 +    state: dict[str, Any] = {
 +        "trace_id": trace_id,
 +        "request_id": request_id,
 +        "started_ns": time.monotonic_ns(),
 +        "method": method,
-+        "path": path,
++        "route_template": safe_route,
 +        "sync_engine": None,
 +        "domain": None,
-+        "dropped_count": 0,
++        "overflow_drop_count": 0,
++        "sink_error_count": 0,
++        "truncated_count": 0,
++        "enqueue_error_count": 0,
++        "_sink_error_baseline": sink_baseline,
++        "_lock": threading.Lock(),
 +        "env": _active_env(),
 +    }
-+    _REQUEST_STATE.set(state)
-+    _OPERATION_SCOPE.set(None)
++    req_token = _REQUEST_STATE.set(state)
++    op_token = _OPERATION_SCOPE.set(None)
++    state["_tokens"] = (req_token, op_token)
 +    return state
++
++
++def reset_request_trace(tokens: Any = None) -> None:
++    """Restore ContextVars via their exact reset tokens; never raises."""
++    try:
++        pair = tokens
++        if isinstance(pair, dict):
++            pair = pair.get("_tokens")
++        elif pair is None:
++            current = _REQUEST_STATE.get()
++            if isinstance(current, dict):
++                pair = current.get("_tokens")
++        if isinstance(pair, tuple) and len(pair) == 2:
++            req_token, op_token = pair
++            try:
++                _OPERATION_SCOPE.reset(op_token)
++            except (ValueError, TypeError):
++                _OPERATION_SCOPE.set(None)
++            try:
++                _REQUEST_STATE.reset(req_token)
++            except (ValueError, TypeError):
++                _REQUEST_STATE.set(None)
++            return
++        _OPERATION_SCOPE.set(None)
++        _REQUEST_STATE.set(None)
++    except Exception:
++        try:
++            _OPERATION_SCOPE.set(None)
++            _REQUEST_STATE.set(None)
++        except Exception:
++            pass
++
++
++@contextmanager
++def request_trace_context(
++    *,
++    incoming_trace_id: str | None = None,
++    request_id: str | None = None,
++    method: str | None = None,
++    route_template: str | None = None,
++):
++    """Scoped request/background trace context with guaranteed ContextVar token cleanup."""
++    state = start_request_trace(
++        incoming_trace_id=incoming_trace_id,
++        request_id=request_id,
++        method=method,
++        route_template=route_template,
++    )
++    tokens = state.get("_tokens")
++    try:
++        yield state
++    finally:
++        reset_request_trace(tokens)
 +
 +
 +def get_request_trace_state() -> dict[str, Any] | None:
 +    return _REQUEST_STATE.get()
 +
 +
++def get_operation_trace_scope() -> dict[str, Any] | None:
++    return _OPERATION_SCOPE.get()
++
++
++def set_request_route_template(url_rule: Any) -> None:
++    """Update the active request trace's normalized route template safely."""
++    try:
++        state = _REQUEST_STATE.get()
++        if state is None:
++            return
++        state["route_template"] = resolve_route_template(url_rule)
++    except Exception:
++        pass
++
++
 +def tag_request_trace(*, sync_engine: str | None = None, domain: str | None = None) -> None:
 +    """Attach sync engine / domain tags to the active request trace state."""
-+    state = _REQUEST_STATE.get()
-+    if state is None:
-+        return
-+    if sync_engine is not None:
-+        state["sync_engine"] = sync_engine
-+    if domain is not None:
-+        state["domain"] = domain
++    try:
++        state = _REQUEST_STATE.get()
++        if state is None:
++            return
++        if sync_engine is not None:
++            state["sync_engine"] = sync_engine
++        if domain is not None:
++            state["domain"] = domain
++    except Exception:
++        pass
 +
 +
 +@contextmanager
@@ -1297,32 +2117,94 @@ index 0000000..f8d843c
 +    try:
 +        yield merged
 +    finally:
-+        _OPERATION_SCOPE.reset(token)
++        try:
++            _OPERATION_SCOPE.reset(token)
++        except (ValueError, TypeError):
++            _OPERATION_SCOPE.set(parent)
 +
 +
 +def update_operation_trace(**fields: Any) -> None:
 +    """Update only the currently active operation scope dict."""
-+    scope = _OPERATION_SCOPE.get()
-+    if scope is None:
-+        return
-+    for key, value in fields.items():
-+        if value is not None:
-+            scope[key] = value
++    try:
++        scope = _OPERATION_SCOPE.get()
++        if scope is None:
++            return
++        for key, value in fields.items():
++            if value is not None:
++                scope[key] = value
++    except Exception:
++        pass
++
++
++def _request_degradation_summary(req: dict[str, Any] | None) -> tuple[int, list[str], dict[str, int]]:
++    if req is None:
++        return 0, [], {
++            "overflow_drop_count": 0,
++            "sink_error_count": 0,
++            "truncated_count": 0,
++            "enqueue_error_count": 0,
++        }
++    lock = req.get("_lock")
++    if lock is not None:
++        with lock:
++            overflow = int(req.get("overflow_drop_count") or 0)
++            sink_err = int(req.get("sink_error_count") or 0)
++            truncated = int(req.get("truncated_count") or 0)
++            enq_err = int(req.get("enqueue_error_count") or 0)
++    else:
++        overflow = int(req.get("overflow_drop_count") or 0)
++        sink_err = int(req.get("sink_error_count") or 0)
++        truncated = int(req.get("truncated_count") or 0)
++        enq_err = int(req.get("enqueue_error_count") or 0)
++    try:
++        disp_sink_delta = max(
++            0, get_dispatcher().sink_error_count - int(req.get("_sink_error_baseline") or 0)
++        )
++        sink_err = max(sink_err, disp_sink_delta)
++    except Exception:
++        pass
++    reasons: list[str] = []
++    if overflow > 0:
++        reasons.append(DEGRADED_QUEUE_OVERFLOW)
++    if sink_err > 0:
++        reasons.append(DEGRADED_SINK_FAILURE)
++    if truncated > 0:
++        reasons.append(DEGRADED_EVENT_TRUNCATED)
++    if enq_err > 0:
++        reasons.append(DEGRADED_ENQUEUE_ERROR)
++    dropped = overflow + sink_err + enq_err
++    return dropped, sorted(reasons), {
++        "overflow_drop_count": overflow,
++        "sink_error_count": sink_err,
++        "truncated_count": truncated,
++        "enqueue_error_count": enq_err,
++    }
 +
 +
 +def snapshot_correlation() -> dict[str, Any]:
 +    """Capture an immutable snapshot of request + active operation correlation."""
 +    snap: dict[str, Any] = {"env": _active_env()}
-+    req = _REQUEST_STATE.get()
-+    if req:
-+        for key in ("trace_id", "request_id", "sync_engine", "domain", "method", "path", "env"):
-+            if req.get(key) is not None:
-+                snap[key] = req[key]
-+    op = _OPERATION_SCOPE.get()
-+    if op:
-+        for key, value in op.items():
-+            if value is not None:
-+                snap[key] = value
++    try:
++        req = _REQUEST_STATE.get()
++        if req:
++            for key in (
++                "trace_id",
++                "request_id",
++                "sync_engine",
++                "domain",
++                "method",
++                "route_template",
++                "env",
++            ):
++                if req.get(key) is not None:
++                    snap[key] = req[key]
++        op = _OPERATION_SCOPE.get()
++        if op:
++            for key, value in op.items():
++                if value is not None:
++                    snap[key] = value
++    except Exception:
++        pass
 +    return snap
 +
 +
@@ -1334,30 +2216,54 @@ index 0000000..f8d843c
 +        payload.update(fields)
 +        payload["event"] = event
 +        payload.setdefault("ts_ms", _now_ms())
-+        if req and int(req.get("dropped_count") or 0) > 0:
-+            payload.setdefault("dropped_count", int(req["dropped_count"]))
++        dropped, reasons, counts = _request_degradation_summary(req)
++        if reasons:
++            payload.setdefault("dropped_count", dropped)
++            payload.setdefault("overflow_drop_count", counts["overflow_drop_count"])
++            payload.setdefault("sink_error_count", counts["sink_error_count"])
++            payload.setdefault("truncated_count", counts["truncated_count"])
++            payload.setdefault("enqueue_error_count", counts["enqueue_error_count"])
++            payload.setdefault("degraded_reasons", ",".join(reasons))
 +            payload.setdefault("telemetry_status", "TELEMETRY_INCOMPLETE")
 +        return get_dispatcher().enqueue(payload, request_state=req)
 +    except Exception:
++        try:
++            get_dispatcher()._record_enqueue_error(_REQUEST_STATE.get())
++        except Exception:
++            pass
 +        return False
 +
 +
-+def finish_request_trace(*, status_code: int) -> tuple[str, int]:
-+    """Emit request transport trace event and return (trace_id, dropped_count)."""
-+    req = _REQUEST_STATE.get()
-+    if req is None:
-+        return "", 0
-+    elapsed_ms = round((time.monotonic_ns() - int(req.get("started_ns") or 0)) / 1_000_000, 2)
-+    dropped = int(req.get("dropped_count") or 0)
-+    emit_trace(
-+        "api_transport",
-+        stage="response",
-+        status_code=int(status_code),
-+        duration_ms=elapsed_ms,
-+        telemetry_status="TELEMETRY_INCOMPLETE" if dropped > 0 else "COMPLETE",
-+    )
-+    dropped = int(req.get("dropped_count") or 0)
-+    return str(req.get("trace_id") or ""), dropped
++def finish_request_trace(*, status_code: int) -> tuple[str, int, list[str]]:
++    """Emit request transport trace event and return (trace_id, dropped_count, degraded_reasons)."""
++    try:
++        req = _REQUEST_STATE.get()
++        if req is None:
++            return "", 0, []
++        elapsed_ms = round((time.monotonic_ns() - int(req.get("started_ns") or 0)) / 1_000_000, 2)
++        dropped, reasons, counts = _request_degradation_summary(req)
++        enqueued = emit_trace(
++            "api_transport",
++            stage="response",
++            status_code=int(status_code),
++            duration_ms=elapsed_ms,
++            dropped_count=dropped if dropped > 0 else None,
++            overflow_drop_count=counts["overflow_drop_count"] if counts["overflow_drop_count"] > 0 else None,
++            sink_error_count=counts["sink_error_count"] if counts["sink_error_count"] > 0 else None,
++            truncated_count=counts["truncated_count"] if counts["truncated_count"] > 0 else None,
++            enqueue_error_count=counts["enqueue_error_count"] if counts["enqueue_error_count"] > 0 else None,
++            degraded_reasons=",".join(reasons) if reasons else None,
++            telemetry_status="TELEMETRY_INCOMPLETE" if reasons else "COMPLETE",
++        )
++        dropped, reasons, _ = _request_degradation_summary(req)
++        if not enqueued and not reasons:
++            reasons = [DEGRADED_ENQUEUE_ERROR]
++            dropped = max(dropped, 1)
++        return str(req.get("trace_id") or ""), dropped, reasons
++    except Exception:
++        req = _REQUEST_STATE.get()
++        trace_id = str(req.get("trace_id") or "") if isinstance(req, dict) else ""
++        return trace_id, 1, [DEGRADED_ENQUEUE_ERROR]
 diff --git a/app/integrations/r2.py b/app/integrations/r2.py
 index 4dee456..7c02137 100644
 --- a/app/integrations/r2.py
@@ -1976,7 +2882,7 @@ index d53bc48..3057377 100644
      response.headers["Cache-Control"] = "no-store"
      return response
 diff --git a/app/modules/sync/service.py b/app/modules/sync/service.py
-index 83963b8..fb42569 100644
+index 83963b8..e7916a9 100644
 --- a/app/modules/sync/service.py
 +++ b/app/modules/sync/service.py
 @@ -14,7 +14,8 @@ from uuid import UUID
@@ -2027,12 +2933,12 @@ index 83963b8..fb42569 100644
 -            })
 +        with operation_trace_scope(
 +            sync_engine="legacy_v1",
-+            domain=operation["entity_type"],
++            domain="sync_probe",
 +            operation_uid=operation["opid"],
-+            local_seq=operation["local_sequence"],
-+            aggregate_kind=operation["entity_type"],
++            local_seq=operation["local_seq"],
++            aggregate_kind="sync_probe",
 +            aggregate_uid=operation["entity_key"],
-+            request_hash=operation["digest"],
++            request_hash=operation["digest"].hex(),
 +        ):
 +            op_replayed = False
 +            op_seq = None

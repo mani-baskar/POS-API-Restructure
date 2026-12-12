@@ -9,9 +9,13 @@ from flask import Flask, g, request
 
 from app.core.errors import register_error_handlers
 from app.core.tracing import (
+    DEGRADED_HEADER,
     DROPPED_HEADER,
     TRACE_HEADER,
     finish_request_trace,
+    reset_request_trace,
+    resolve_route_template,
+    set_request_route_template,
     start_request_trace,
 )
 
@@ -29,13 +33,18 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.before_request
     def request_id() -> None:
         g.request_id = secrets.token_hex(12)
-        trace_state = start_request_trace(
-            incoming_trace_id=request.headers.get(TRACE_HEADER),
-            request_id=g.request_id,
-            method=request.method,
-            path=request.path,
-        )
-        g.trace_id = trace_state["trace_id"]
+        try:
+            trace_state = start_request_trace(
+                incoming_trace_id=request.headers.get(TRACE_HEADER),
+                request_id=g.request_id,
+                method=request.method,
+                route_template=resolve_route_template(request.url_rule),
+            )
+            g.trace_id = trace_state["trace_id"]
+            g._trace_tokens = trace_state.get("_tokens")
+        except Exception:
+            g.trace_id = f"tr-{g.request_id}"
+            g._trace_tokens = None
         sector = os.getenv("KALLAH_DEPLOY_ENV")
         header = request.headers.get("X-Kallah-Env")
         if sector and header is not None and header.strip().lower() != sector:
@@ -44,7 +53,17 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.after_request
     def secure_headers(response):
-        trace_id, dropped = finish_request_trace(status_code=response.status_code)
+        trace_id = g.get("trace_id", "")
+        dropped = 0
+        degraded_reasons: list[str] = []
+        try:
+            set_request_route_template(request.url_rule)
+            trace_id, dropped, degraded_reasons = finish_request_trace(
+                status_code=response.status_code
+            )
+        except Exception:
+            dropped = max(dropped, 1)
+            degraded_reasons = ["ENQUEUE_ERROR"]
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
@@ -53,7 +72,13 @@ def create_app(test_config: dict | None = None) -> Flask:
         response.headers[TRACE_HEADER] = trace_id or g.get("trace_id", "")
         if dropped > 0:
             response.headers[DROPPED_HEADER] = str(dropped)
+        if degraded_reasons:
+            response.headers[DEGRADED_HEADER] = ",".join(degraded_reasons)
         return response
+
+    @app.teardown_request
+    def cleanup_request_trace(_exc) -> None:
+        reset_request_trace(g.pop("_trace_tokens", None))
 
     register_error_handlers(app)
 
