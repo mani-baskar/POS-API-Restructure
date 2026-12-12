@@ -1,0 +1,903 @@
+diff --git a/.ai/tests/test_trace_observability.py b/.ai/tests/test_trace_observability.py
+index 28911a4..72c688b 100644
+--- a/.ai/tests/test_trace_observability.py
++++ b/.ai/tests/test_trace_observability.py
+@@ -1,4 +1,4 @@
+-"""Wave 1A trace observability unit & real Flask/SQLAlchemy integration tests.
++"""Wave 1A + Pre-Wave-1B Hardening unit & real Flask/SQLAlchemy integration tests.
+ 
+ Verifies:
+ 1. True DBAPI commit/rollback/invalidation truth (never pool checkin as proof)
+@@ -6,13 +6,16 @@ Verifies:
+    connection, commit failures, rollback failures, and connection invalidation.
+ 2. Flask teardown_request ContextVar token cleanup across consecutive requests,
+    exceptions, concurrent threads, and background request_trace_context scopes.
+-3. Strict field-specific telemetry validation and normalized route templates
+-   (preventing secrets, PII, emails, phones, JWTs, signed URLs, and raw paths
+-   from entering logs even through allowlisted fields).
++3. Strict field-specific telemetry validation and normalized route templates,
++   preserving all 168 legitimate registered Flask routes (including
++   /api/v1/devices/secret-access/*) while blocking sensitive values in data
++   fields and raw URLs.
+ 4. Blanket callback and dispatcher failure isolation (diagnostics never alter
+    DB transactions or HTTP API responses).
+ 5. Distinct degradation accounting for QUEUE_OVERFLOW, SINK_FAILURE,
+-   EVENT_TRUNCATED, and ENQUEUE_ERROR.
++   EVENT_TRUNCATED, ENQUEUE_ERROR, and MISSING_EVENTS — including late
++   asynchronous sink failures occurring AFTER HTTP response return so
++   incomplete telemetry never falsely reports COMPLETE.
+ 6. Unchanged HTTP JSON envelopes, R2 presign-vs-verification separation, and
+    coverage across all six sync engines.
+ """
+@@ -152,17 +155,31 @@ class TraceCoreAndValidationTests(unittest.TestCase):
+         for leak in ("alice@customer.in", "eyJhbGci", "topsecret123", "9876543210", "SELECT", "X-Amz", "PRAGMA", "Secret Person"):
+             self.assertNotIn(leak, serialized)
+ 
+-    def test_route_template_normalization(self):
++    def test_route_template_normalization_preserves_legitimate_secret_access_routes(self):
+         class _Rule:
+             def __init__(self, rule: str):
+                 self.rule = rule
+ 
+-        self.assertEqual(tracing.resolve_route_template(_Rule("/api/v1/sync/v2/commands")), "/api/v1/sync/v2/commands")
+-        self.assertEqual(tracing.resolve_route_template(_Rule("/api/v1/sales/<int:doc_id>")), "/api/v1/sales/<int:doc_id>")
+-        self.assertEqual(tracing.resolve_route_template(None), "<unmatched>")
+-        self.assertEqual(tracing.resolve_route_template("/api/v1/users/alice@x.com"), "<unmatched>")
+-        self.assertEqual(tracing.resolve_route_template("/api/v1/search?q=secret"), "<unmatched>")
+-        self.assertEqual(tracing.resolve_route_template("/api/v1/../etc/passwd"), "<unmatched>")
++        for safe_rule in (
++            "/api/v1/sync/v2/commands",
++            "/api/v1/sales/<int:doc_id>",
++            "/api/v1/devices/secret-access/request",
++            "/api/v1/devices/secret-access/verify",
++            "/api/v1/devices/secret-access/recovery/request",
++            "/api/v1/devices/secret-access/recovery/verify",
++        ):
++            self.assertEqual(tracing.resolve_route_template(_Rule(safe_rule)), safe_rule)
++            self.assertEqual(tracing.validate_field("route_template", safe_rule), safe_rule)
++
++        for unsafe_path in (
++            None,
++            "/api/v1/users/alice@x.com",
++            "/api/v1/search?q=secret",
++            "/api/v1/../etc/passwd",
++            "/api/v1/devices/9876543210",
++            "/api/v1/auth/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
++        ):
++            self.assertEqual(tracing.resolve_route_template(unsafe_path), "<unmatched>")
+ 
+     def test_distinct_degradation_queue_overflow(self):
+         disp = tracing.configure_dispatcher_for_tests(maxsize=2, sink=lambda _: None, start_worker=False)
+@@ -189,31 +206,95 @@ class TraceCoreAndValidationTests(unittest.TestCase):
+         finally:
+             disp.shutdown(timeout_s=0.05)
+ 
+-    def test_distinct_degradation_async_sink_failure(self):
+-        def broken_sink(_line: str) -> None:
+-            raise RuntimeError("disk full in telemetry sink")
++    def test_late_async_sink_failure_cannot_falsely_report_complete(self):
++        gate = threading.Event()
++        delivered_lines: list[str] = []
++
++        def delayed_failing_sink(line: str) -> None:
++            gate.wait(timeout=1.0)
++            obj = json.loads(line)
++            if obj.get("event") == "trace_telemetry_degraded":
++                delivered_lines.append(line)
++                return
++            raise RuntimeError("late sink outage after HTTP response")
+ 
+-        disp = tracing.configure_dispatcher_for_tests(maxsize=32, sink=broken_sink, start_worker=True)
++        disp = tracing.configure_dispatcher_for_tests(
++            maxsize=32, sink=delayed_failing_sink, start_worker=True
++        )
+         try:
+             with tracing.request_trace_context(
+-                incoming_trace_id="tr-sinkfail-test-1",
+-                request_id="reqsinkfail1",
++                incoming_trace_id="tr-latesink-0001",
++                request_id="reqlatesink1",
++                method="POST",
++                route_template="/api/v1/sync/v2/commands",
++            ):
++                self.assertTrue(tracing.emit_trace("db_commit_confirmed", stage="database", commit_confirmed=True))
++                # Finish request BEFORE background worker runs sink!
++                _, dropped_before, reasons_before = tracing.finish_request_trace(status_code=200)
++                self.assertEqual(dropped_before, 0)
++                self.assertEqual(reasons_before, [])
++            # While async delivery is in flight, health MUST NOT claim COMPLETE!
++            in_flight_health = disp.telemetry_health()
++            self.assertEqual(in_flight_health["telemetry_status"], "ENQUEUED")
++            self.assertGreater(in_flight_health["pending_count"], 0)
++
++            # Release sink -> late failure occurs AFTER request finished
++            gate.set()
++            disp.flush(timeout_s=0.5)
++            after_health = disp.telemetry_health()
++            self.assertEqual(after_health["telemetry_status"], "TELEMETRY_INCOMPLETE")
++            self.assertGreaterEqual(after_health["sink_error_count"], 2)
++            self.assertIn(tracing.DEGRADED_SINK_FAILURE, after_health["degraded_reasons"])
++            self.assertTrue(disp.is_trace_degraded("tr-latesink-0001"))
++
++            # Correlated degraded notice must reference the failed trace_id
++            degraded_events = _parse_events(delivered_lines)
++            self.assertTrue(any(
++                e.get("event") == "trace_telemetry_degraded"
++                and e.get("trace_id") == "tr-latesink-0001"
++                and e.get("telemetry_status") == "TELEMETRY_INCOMPLETE"
++                for e in degraded_events
++            ))
++
++            # Subsequent request while sink is still failing sees SINK_FAILURE immediately
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-latesink-0002",
++                request_id="reqlatesink2",
++                method="GET",
++                route_template="/",
++            ):
++                _, dropped_next, reasons_next = tracing.finish_request_trace(status_code=200)
++                self.assertGreaterEqual(dropped_next, 1)
++                self.assertIn(tracing.DEGRADED_SINK_FAILURE, reasons_next)
++        finally:
++            gate.set()
++            disp.shutdown(timeout_s=0.1)
++
++    def test_missing_undelivered_events_on_stopped_dispatcher_reported_incomplete(self):
++        disp = tracing.configure_dispatcher_for_tests(
++            maxsize=16, sink=lambda _: None, start_worker=False
++        )
++        try:
++            with tracing.request_trace_context(
++                incoming_trace_id="tr-missing-ev-01",
++                request_id="reqmissing01",
+                 method="POST",
+                 route_template="/api/v1/sync/v2/commands",
+             ):
+                 self.assertTrue(tracing.emit_trace("sync_operation_completed", stage="sync_v2_commands"))
+-                disp.flush(timeout_s=0.25)
+-                _, dropped, reasons = tracing.finish_request_trace(status_code=200)
+-                disp.flush(timeout_s=0.25)
+-                self.assertGreaterEqual(dropped, 1)
+-                self.assertIn(tracing.DEGRADED_SINK_FAILURE, reasons)
+-            health = disp.telemetry_health()
+-            self.assertGreaterEqual(health["sink_error_count"], 1)
+-            self.assertEqual(health["overflow_drop_count"], 0)
+-            self.assertEqual(health["truncated_count"], 0)
+-            self.assertEqual(health["telemetry_status"], "TELEMETRY_INCOMPLETE")
++                tracing.finish_request_trace(status_code=200)
++            # Worker never ran -> events still pending, NOT COMPLETE
++            h_before = disp.telemetry_health()
++            self.assertEqual(h_before["telemetry_status"], "ENQUEUED")
++            self.assertEqual(h_before["pending_count"], 2)
++            # Shutting down with undelivered items marks them MISSING_EVENTS
++            disp.shutdown(timeout_s=0.02)
++            h_after = disp.telemetry_health()
++            self.assertEqual(h_after["telemetry_status"], "TELEMETRY_INCOMPLETE")
++            self.assertEqual(h_after["missing_event_count"], 2)
++            self.assertIn(tracing.DEGRADED_MISSING_EVENTS, h_after["degraded_reasons"])
+         finally:
+-            disp.shutdown(timeout_s=0.05)
++            disp.shutdown(timeout_s=0.02)
+ 
+     def test_distinct_degradation_event_truncation(self):
+         captured: list[str] = []
+@@ -305,6 +386,7 @@ class TraceCoreAndValidationTests(unittest.TestCase):
+         events = _parse_events(self.lines)
+         self.assertEqual(len(events), 8)
+         self.assertEqual({e["trace_id"] for e in events}, {f"tr-bg-worker-{i:02d}" for i in range(8)})
++        self.assertEqual(self.disp.telemetry_health()["telemetry_status"], "COMPLETE")
+ 
+     def test_r2_presign_vs_object_verification_separation(self):
+         client = wrap_r2_client(_FakeR2Client())
+@@ -409,7 +491,6 @@ class SQLAlchemyTransactionTracingIntegrationTests(unittest.TestCase):
+                     with tracing.operation_trace_scope(operation_uid="op-multi-1"):
+                         with conn.begin():
+                             conn.execute(text("INSERT INTO multi_tx (id) VALUES (1)"))
+-                    # Still checked out! Verify tx #1 is ALREADY confirmed without pool checkin.
+                     ev1 = [e for e in self._events() if e.get("event") == "db_commit_confirmed"]
+                     self.assertEqual(len(ev1), 1)
+                     self.assertEqual(ev1[0]["operation_uid"], "op-multi-1")
+@@ -417,7 +498,6 @@ class SQLAlchemyTransactionTracingIntegrationTests(unittest.TestCase):
+                     with tracing.operation_trace_scope(operation_uid="op-multi-2"):
+                         with conn.begin():
+                             conn.execute(text("INSERT INTO multi_tx (id) VALUES (2)"))
+-                    # Explicit commit style on same checked-out connection.
+                     with tracing.operation_trace_scope(operation_uid="op-multi-3"):
+                         conn.execute(text("INSERT INTO multi_tx (id) VALUES (3)"))
+                         conn.commit()
+@@ -491,7 +571,6 @@ class SQLAlchemyTransactionTracingIntegrationTests(unittest.TestCase):
+             engine.dispose()
+ 
+     def test_rollback_and_rollback_failure_recorded_accurately(self):
+-        # Part A: clean rollback
+         engine = create_engine("sqlite:///:memory:", poolclass=StaticPool, future=True)
+         db_mod.attach_transaction_tracing(engine)
+         try:
+@@ -523,7 +602,6 @@ class SQLAlchemyTransactionTracingIntegrationTests(unittest.TestCase):
+         finally:
+             engine.dispose()
+ 
+-        # Part B: rollback itself fails at DBAPI layer
+         with self.lock:
+             self.lines.clear()
+ 
+@@ -642,8 +720,49 @@ class FlaskLifecycleAndContractIntegrationTests(unittest.TestCase):
+         with self.lock:
+             return _parse_events(list(self.lines))
+ 
++    def test_all_registered_flask_routes_preserve_normalized_route_template(self):
++        rules = [
++            r for r in self.app.url_map.iter_rules()
++            if r.endpoint != "static" and not r.rule.startswith("/api/v1/_trace_test_")
++        ]
++        self.assertGreaterEqual(len(rules), 168)
++        for rule in rules:
++            resolved = tracing.resolve_route_template(rule)
++            self.assertEqual(resolved, rule.rule, msg=f"Legitimate route collapsed: {rule.rule} -> {resolved}")
++            self.assertEqual(tracing.validate_field("route_template", resolved), rule.rule)
++
++    def test_secret_access_routes_trace_normalized_template_without_exposing_payload_secrets(self):
++        secret_routes = [
++            "/api/v1/devices/secret-access/request",
++            "/api/v1/devices/secret-access/verify",
++            "/api/v1/devices/secret-access/recovery/request",
++            "/api/v1/devices/secret-access/recovery/verify",
++        ]
++        for idx, route in enumerate(secret_routes):
++            tid = f"tr-secroute-{idx:03d}"
++            resp = self.client.post(
++                route,
++                json={"pin": "998877", "password": "SuperSecretPassword!", "otp": "123456"},
++                headers={
++                    tracing.TRACE_HEADER: tid,
++                    "Authorization": "Bearer super-secret-jwt-value",
++                },
++            )
++            self.assertIn(resp.status_code, (400, 401, 403, 503))
++            self.assertEqual(resp.headers.get(tracing.TRACE_HEADER), tid)
++            self.assertIsNone(tracing.get_request_trace_state())
++
++        events = self._events()
++        raw_blob = "\n".join(self.lines)
++        for secret in ("998877", "SuperSecretPassword", "123456", "super-secret-jwt-value"):
++            self.assertNotIn(secret, raw_blob)
++        transports = {e["trace_id"]: e for e in events if e.get("event") == "api_transport"}
++        for idx, route in enumerate(secret_routes):
++            tid = f"tr-secroute-{idx:03d}"
++            self.assertEqual(transports[tid]["route_template"], route)
++            self.assertEqual(transports[tid]["telemetry_status"], "ENQUEUED")
++
+     def test_teardown_cleans_contextvars_across_consecutive_requests_and_exceptions(self):
+-        # 1. Normal 200 request — JSON contract unchanged
+         r1 = self.client.get("/", headers={tracing.TRACE_HEADER: "tr-flask-seq-001"})
+         self.assertEqual(r1.status_code, 200)
+         self.assertEqual(r1.headers.get(tracing.TRACE_HEADER), "tr-flask-seq-001")
+@@ -655,7 +774,6 @@ class FlaskLifecycleAndContractIntegrationTests(unittest.TestCase):
+         self.assertIsNone(tracing.get_request_trace_state())
+         self.assertIsNone(tracing.get_operation_trace_scope())
+ 
+-        # 2. Unmatched 404 route containing sensitive email in raw path
+         r2 = self.client.get(
+             "/api/v1/unknown/alice@sensitive.in/9876543210",
+             headers={tracing.TRACE_HEADER: "tr-flask-seq-002"},
+@@ -664,7 +782,6 @@ class FlaskLifecycleAndContractIntegrationTests(unittest.TestCase):
+         self.assertEqual(r2.headers.get(tracing.TRACE_HEADER), "tr-flask-seq-002")
+         self.assertIsNone(tracing.get_request_trace_state())
+ 
+-        # 3. Unhandled 500 view exception on parameterized route
+         r3 = self.client.get(
+             "/api/v1/_trace_test_boom/42",
+             headers={tracing.TRACE_HEADER: "tr-flask-seq-003"},
+@@ -675,7 +792,6 @@ class FlaskLifecycleAndContractIntegrationTests(unittest.TestCase):
+         self.assertIsNone(tracing.get_request_trace_state())
+         self.assertIsNone(tracing.get_operation_trace_scope())
+ 
+-        # 4. Environment mismatch 409 ApiError
+         with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "dev"}):
+             r4 = self.client.get(
+                 "/",
+@@ -724,7 +840,6 @@ class FlaskLifecycleAndContractIntegrationTests(unittest.TestCase):
+         self.assertEqual({e["trace_id"] for e in transports}, {f"tr-conc-http-{i:02d}" for i in range(8)})
+ 
+     def test_sink_failure_and_overflow_never_break_http_and_surface_degraded_headers(self):
+-        # A. Sink raises on every call -> HTTP 200 still succeeds
+         disp = tracing.configure_dispatcher_for_tests(
+             maxsize=32, sink=lambda _line: (_ for _ in ()).throw(RuntimeError("sink down"))
+         )
+@@ -734,10 +849,14 @@ class FlaskLifecycleAndContractIntegrationTests(unittest.TestCase):
+             self.assertTrue(r1.get_json()["success"])
+             disp.flush(timeout_s=0.25)
+             self.assertGreaterEqual(disp.sink_error_count, 1)
++            self.assertTrue(disp.is_trace_degraded("tr-sinkdown-001"))
++            # Subsequent request immediately reflects active sink failure via header
++            r1b = self.client.get("/", headers={tracing.TRACE_HEADER: "tr-sinkdown-002"})
++            self.assertEqual(r1b.status_code, 200)
++            self.assertIn(tracing.DEGRADED_SINK_FAILURE, r1b.headers.get(tracing.DEGRADED_HEADER, ""))
+         finally:
+             disp.shutdown(timeout_s=0.05)
+ 
+-        # B. Queue full -> X-Kallah-Trace-Dropped & X-Kallah-Trace-Degraded headers set, HTTP 200 intact
+         disp2 = tracing.configure_dispatcher_for_tests(maxsize=1, sink=lambda _: None, start_worker=False)
+         try:
+             disp2.enqueue({"event": "seed_fill", "ts_ms": 1})
+@@ -751,8 +870,6 @@ class FlaskLifecycleAndContractIntegrationTests(unittest.TestCase):
+             disp2.shutdown(timeout_s=0.05)
+ 
+     def test_trace_routes_preserve_auth_contracts_across_all_sync_engines(self):
+-        # Unauthenticated calls to sync endpoints across all 6 engines must still return 401
+-        # with unchanged JSON envelope and normalized route_template in telemetry.
+         endpoints = [
+             ("GET", "/api/v1/devices/status"),
+             ("GET", "/api/v1/sync/v2/capabilities"),
+diff --git a/app/core/tracing.py b/app/core/tracing.py
+index a09643e..04364aa 100644
+--- a/app/core/tracing.py
++++ b/app/core/tracing.py
+@@ -7,20 +7,21 @@ Guarantees:
+ - Restores ContextVar state strictly via token reset on Flask teardown_request
+   and request_trace_context exit across consecutive requests, exceptions,
+   concurrent threads, and background operations.
+-- Uses normalized route templates (e.g. ``/api/v1/sales/<int:id>`` or
+-  ``<unmatched>``) instead of raw request paths.
+-- Enforces field-specific allowlist validation so secrets, tokens, emails,
+-  phone numbers, signed URLs, SQL text, and PII cannot enter logs even through
+-  allowlisted fields.
+-- Explicitly distinguishes queue overflow, asynchronous sink failures,
+-  truncated events, and enqueue/serialization errors via separate counters,
+-  rate-limited ``trace_telemetry_degraded`` notices, ``X-Kallah-Trace-Dropped``,
+-  and ``X-Kallah-Trace-Degraded`` headers so incomplete telemetry is never
+-  represented as verified success.
++- Preserves normalized Flask route templates (including legitimate static
++  secret-access endpoints such as ``/api/v1/devices/secret-access/request``)
++  while rejecting raw query strings, emails, phone numbers, JWTs, signed URLs,
++  and path traversal, and enforcing strict sensitive-content guards on all
++  non-route data fields.
++- Never falsely reports ``COMPLETE`` while asynchronous delivery is still in
++  flight, or after late asynchronous sink failures or missing/undelivered
++  events: ``api_transport`` emits ``ENQUEUED`` (or ``TELEMETRY_INCOMPLETE``),
++  while ``COMPLETE`` is reported by ``telemetry_health()`` ONLY when
++  ``pending_count == 0`` and all degradation counters are zero.
+ """
+ from __future__ import annotations
+ 
+ import atexit
++from collections import deque
+ from contextlib import contextmanager
+ import contextvars
+ import json
+@@ -43,6 +44,7 @@ DEGRADED_QUEUE_OVERFLOW = "QUEUE_OVERFLOW"
+ DEGRADED_SINK_FAILURE = "SINK_FAILURE"
+ DEGRADED_EVENT_TRUNCATED = "EVENT_TRUNCATED"
+ DEGRADED_ENQUEUE_ERROR = "ENQUEUE_ERROR"
++DEGRADED_MISSING_EVENTS = "MISSING_EVENTS"
+ 
+ DEFAULT_QUEUE_MAXSIZE = 512
+ MAX_EVENT_BYTES = 2048
+@@ -64,16 +66,26 @@ _ROUTE_TEMPLATE_RE = re.compile(
+ )
+ _DEGRADED_REASONS_RE = re.compile(r"^[A-Z_]+(?:,[A-Z_]+)*$")
+ _PURE_PHONE_DIGITS_RE = re.compile(r"^\d{10,15}$")
++_ROUTE_PHONE_SEGMENT_RE = re.compile(r"(?<![A-Za-z0-9])\d{10,15}(?![A-Za-z0-9])")
+ _JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}")
+ _SENSITIVE_SUBSTRING_RE = re.compile(
+     r"(?i)(bearer\b|x-amz-|pragma\b|password|secret|apikey|api_key|"
+     r"access_key|private_key|authorization|sqlcipher|https?://|"
+     r"select\s+|insert\s+|update\s+|delete\s+|drop\s+|union\s+)"
+ )
++_SENSITIVE_ROUTE_SUBSTRING_RE = re.compile(
++    r"(?i)(bearer\b|x-amz-|pragma\b|sqlcipher|https?://|"
++    r"select\s+|insert\s+|update\s+|delete\s+|drop\s+|union\s+)"
++)
+ 
+ _ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+ _ALLOWED_ENVS = frozenset({"dev", "tst", "prd"})
+-_ALLOWED_TELEMETRY_STATUS = frozenset({"COMPLETE", "TELEMETRY_INCOMPLETE", "TRUNCATED"})
++_ALLOWED_TELEMETRY_STATUS = frozenset({
++    "ENQUEUED",
++    "COMPLETE",
++    "TELEMETRY_INCOMPLETE",
++    "TRUNCATED",
++})
+ _ALLOWED_TX_OUTCOMES = frozenset({
+     "committed",
+     "commit_failed",
+@@ -136,6 +148,9 @@ ALLOWED_FIELDS = frozenset({
+     "object_verified",
+     "peer_sqlite_committed",
+     "row_count",
++    "events_enqueued",
++    "events_delivered",
++    "missing_event_count",
+     "dropped_count",
+     "dropped_total",
+     "overflow_drop_count",
+@@ -179,6 +194,22 @@ def _has_sensitive_content(value: str) -> bool:
+     return False
+ 
+ 
++def _has_sensitive_route_content(value: str) -> bool:
++    """Validate route templates without falsely blocking static Flask route names
++    such as ``/api/v1/devices/secret-access/request``."""
++    if "@" in value or "?" in value or "&" in value or "=" in value or "+" in value:
++        return True
++    if ".." in value or " " in value or "\t" in value:
++        return True
++    if _JWT_RE.search(value):
++        return True
++    if _SENSITIVE_ROUTE_SUBSTRING_RE.search(value):
++        return True
++    if _ROUTE_PHONE_SEGMENT_RE.search(value):
++        return True
++    return False
++
++
+ def _validate_non_negative_int(value: Any) -> int | None:
+     if isinstance(value, bool) or not isinstance(value, int):
+         return None
+@@ -229,12 +260,19 @@ def _validate_regex(pattern: re.Pattern[str], *, check_sensitive: bool = True, m
+ 
+ 
+ def resolve_route_template(url_rule: Any) -> str:
+-    """Resolve a Flask url_rule object or template string into a safe route template."""
++    """Resolve a Flask url_rule object or static template string into a safe route template.
++
++    Preserves legitimate static route templates such as
++    ``/api/v1/devices/secret-access/request`` while rejecting raw query strings,
++    emails, phone numbers, JWTs, signed URLs, and path traversal.
++    """
+     raw = getattr(url_rule, "rule", url_rule) if url_rule is not None else None
+     if not isinstance(raw, str):
+         return "<unmatched>"
+-    clean = _CONTROL_RE.sub("", raw).strip()
+-    if not clean or ".." in clean or _has_sensitive_content(clean):
++    if _CONTROL_RE.search(raw):
++        return "<unmatched>"
++    clean = raw.strip()
++    if not clean or len(clean) > MAX_STRING_LEN or _has_sensitive_route_content(clean):
+         return "<unmatched>"
+     if _ROUTE_TEMPLATE_RE.fullmatch(clean):
+         return clean
+@@ -247,7 +285,7 @@ def _validate_route_template(value: Any) -> str | None:
+     if _CONTROL_RE.search(value):
+         return None
+     clean = value.strip()
+-    if not clean or len(clean) > MAX_STRING_LEN or ".." in clean or _has_sensitive_content(clean):
++    if not clean or len(clean) > MAX_STRING_LEN or _has_sensitive_route_content(clean):
+         return None
+     return clean if _ROUTE_TEMPLATE_RE.fullmatch(clean) else None
+ 
+@@ -286,6 +324,9 @@ FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
+     "object_verified": _validate_bool,
+     "peer_sqlite_committed": _validate_bool,
+     "row_count": _validate_non_negative_int,
++    "events_enqueued": _validate_non_negative_int,
++    "events_delivered": _validate_non_negative_int,
++    "missing_event_count": _validate_non_negative_int,
+     "dropped_count": _validate_non_negative_int,
+     "dropped_total": _validate_non_negative_int,
+     "overflow_drop_count": _validate_non_negative_int,
+@@ -377,7 +418,7 @@ def _default_sink(line: str) -> None:
+ 
+ 
+ class AsyncTraceDispatcher:
+-    """Bounded, non-blocking background dispatcher with distinct degradation counters."""
++    """Bounded, non-blocking background dispatcher with late-failure & missing-event tracking."""
+ 
+     def __init__(
+         self,
+@@ -389,16 +430,22 @@ class AsyncTraceDispatcher:
+     ) -> None:
+         self._maxsize = max(1, int(maxsize))
+         self._max_event_bytes = max(128, int(max_event_bytes))
+-        self._queue: queue.Queue[tuple[str, dict[str, Any] | None] | None] = queue.Queue(
+-            maxsize=self._maxsize
+-        )
++        self._queue: queue.Queue[
++            tuple[str, dict[str, Any] | None, dict[str, Any]] | None
++        ] = queue.Queue(maxsize=self._maxsize)
+         self._sink: Callable[[str], None] = sink or _default_sink
+         self._lock = threading.Lock()
++        self._enqueued_total = 0
++        self._delivered_total = 0
+         self._overflow_drop_count = 0
+         self._sink_error_count = 0
++        self._consecutive_sink_failures = 0
+         self._truncated_count = 0
+         self._enqueue_error_count = 0
++        self._missing_event_count = 0
+         self._degraded_pending = False
++        self._last_failed_meta: dict[str, Any] = {}
++        self._failed_trace_ids: deque[str] = deque(maxlen=64)
+         self._stopped = False
+         self._worker: threading.Thread | None = None
+         if start_worker:
+@@ -430,6 +477,11 @@ class AsyncTraceDispatcher:
+         with self._lock:
+             return self._sink_error_count
+ 
++    @property
++    def consecutive_sink_failures(self) -> int:
++        with self._lock:
++            return self._consecutive_sink_failures
++
+     @property
+     def truncated_count(self) -> int:
+         with self._lock:
+@@ -440,6 +492,11 @@ class AsyncTraceDispatcher:
+         with self._lock:
+             return self._enqueue_error_count
+ 
++    @property
++    def missing_event_count(self) -> int:
++        with self._lock:
++            return self._compute_missing_locked()
++
+     @property
+     def dropped_total(self) -> int:
+         with self._lock:
+@@ -447,14 +504,33 @@ class AsyncTraceDispatcher:
+                 self._overflow_drop_count
+                 + self._sink_error_count
+                 + self._enqueue_error_count
++                + self._compute_missing_locked()
+             )
+ 
++    def is_trace_degraded(self, trace_id: str) -> bool:
++        with self._lock:
++            return trace_id in self._failed_trace_ids
++
++    def _compute_pending_locked(self) -> int:
++        return max(0, self._enqueued_total - self._delivered_total - self._sink_error_count)
++
++    def _compute_missing_locked(self) -> int:
++        pending = self._compute_pending_locked()
++        worker_dead = self._stopped or (self._worker is not None and not self._worker.is_alive())
++        if worker_dead and pending > 0:
++            return max(self._missing_event_count, pending)
++        return self._missing_event_count
++
+     def telemetry_health(self) -> dict[str, Any]:
+         with self._lock:
++            enqueued = self._enqueued_total
++            delivered = self._delivered_total
+             overflow = self._overflow_drop_count
+             sink_err = self._sink_error_count
+             truncated = self._truncated_count
+             enq_err = self._enqueue_error_count
++            pending = self._compute_pending_locked()
++            missing = self._compute_missing_locked()
+         reasons: list[str] = []
+         if overflow > 0:
+             reasons.append(DEGRADED_QUEUE_OVERFLOW)
+@@ -464,15 +540,27 @@ class AsyncTraceDispatcher:
+             reasons.append(DEGRADED_EVENT_TRUNCATED)
+         if enq_err > 0:
+             reasons.append(DEGRADED_ENQUEUE_ERROR)
+-        dropped = overflow + sink_err + enq_err
++        if missing > 0:
++            reasons.append(DEGRADED_MISSING_EVENTS)
++        dropped = overflow + sink_err + enq_err + missing
++        if reasons:
++            status = "TELEMETRY_INCOMPLETE"
++        elif pending > 0:
++            status = "ENQUEUED"
++        else:
++            status = "COMPLETE"
+         return {
++            "events_enqueued": enqueued,
++            "events_delivered": delivered,
++            "pending_count": pending,
++            "missing_event_count": missing,
+             "overflow_drop_count": overflow,
+             "sink_error_count": sink_err,
+             "truncated_count": truncated,
+             "enqueue_error_count": enq_err,
+             "dropped_total": dropped,
+             "degraded_reasons": sorted(reasons),
+-            "telemetry_status": "TELEMETRY_INCOMPLETE" if reasons else "COMPLETE",
++            "telemetry_status": status,
+         }
+ 
+     def _bump_request_counter(self, request_state: dict[str, Any] | None, key: str) -> None:
+@@ -488,16 +576,24 @@ class AsyncTraceDispatcher:
+         except Exception:
+             pass
+ 
+-    def _record_overflow(self, request_state: dict[str, Any] | None) -> None:
++    def _record_overflow(self, request_state: dict[str, Any] | None, meta: dict[str, Any]) -> None:
+         with self._lock:
+             self._overflow_drop_count += 1
+             self._degraded_pending = True
++            self._last_failed_meta = dict(meta)
++            tid = meta.get("trace_id")
++            if isinstance(tid, str) and tid:
++                self._failed_trace_ids.append(tid)
+         self._bump_request_counter(request_state, "overflow_drop_count")
+ 
+-    def _record_enqueue_error(self, request_state: dict[str, Any] | None) -> None:
++    def _record_enqueue_error(self, request_state: dict[str, Any] | None, meta: dict[str, Any]) -> None:
+         with self._lock:
+             self._enqueue_error_count += 1
+             self._degraded_pending = True
++            self._last_failed_meta = dict(meta)
++            tid = meta.get("trace_id")
++            if isinstance(tid, str) and tid:
++                self._failed_trace_ids.append(tid)
+         self._bump_request_counter(request_state, "enqueue_error_count")
+ 
+     def _record_truncated(self, request_state: dict[str, Any] | None) -> None:
+@@ -506,10 +602,15 @@ class AsyncTraceDispatcher:
+             self._degraded_pending = True
+         self._bump_request_counter(request_state, "truncated_count")
+ 
+-    def _record_sink_error(self, request_state: dict[str, Any] | None) -> None:
++    def _record_sink_error(self, request_state: dict[str, Any] | None, meta: dict[str, Any]) -> None:
+         with self._lock:
+             self._sink_error_count += 1
++            self._consecutive_sink_failures += 1
+             self._degraded_pending = True
++            self._last_failed_meta = dict(meta)
++            tid = meta.get("trace_id")
++            if isinstance(tid, str) and tid:
++                self._failed_trace_ids.append(tid)
+         self._bump_request_counter(request_state, "sink_error_count")
+ 
+     def enqueue(
+@@ -518,6 +619,14 @@ class AsyncTraceDispatcher:
+         request_state: dict[str, Any] | None = None,
+     ) -> bool:
+         """Attempt non-blocking enqueue; never raises or blocks caller."""
++        meta = {
++            "trace_id": validate_field("trace_id", event_payload.get("trace_id")),
++            "request_id": validate_field("request_id", event_payload.get("request_id")),
++            "operation_uid": validate_field("operation_uid", event_payload.get("operation_uid")),
++        }
++        if self._stopped:
++            self._record_enqueue_error(request_state, meta)
++            return False
+         try:
+             line, was_truncated = serialize_event_with_meta(
+                 event_payload, max_bytes=self._max_event_bytes
+@@ -525,25 +634,38 @@ class AsyncTraceDispatcher:
+             if was_truncated:
+                 self._record_truncated(request_state)
+         except Exception:
+-            self._record_enqueue_error(request_state)
++            self._record_enqueue_error(request_state, meta)
+             return False
+         try:
+-            self._queue.put_nowait((line, request_state))
++            self._queue.put_nowait((line, request_state, meta))
++            with self._lock:
++                self._enqueued_total += 1
++            self._bump_request_counter(request_state, "events_enqueued")
+             return True
+         except queue.Full:
+-            self._record_overflow(request_state)
++            self._record_overflow(request_state, meta)
+             return False
+         except Exception:
+-            self._record_enqueue_error(request_state)
++            self._record_enqueue_error(request_state, meta)
+             return False
+ 
+-    def _emit_line(self, line: str, request_state: dict[str, Any] | None) -> None:
++    def _emit_line(
++        self,
++        line: str,
++        request_state: dict[str, Any] | None,
++        meta: dict[str, Any],
++    ) -> None:
+         try:
+             with self._lock:
+                 sink = self._sink
+             sink(line)
+         except Exception:
+-            self._record_sink_error(request_state)
++            self._record_sink_error(request_state, meta)
++        else:
++            with self._lock:
++                self._delivered_total += 1
++                self._consecutive_sink_failures = 0
++            self._bump_request_counter(request_state, "events_delivered")
+ 
+     def _maybe_emit_degraded_notice(self) -> None:
+         with self._lock:
+@@ -554,6 +676,8 @@ class AsyncTraceDispatcher:
+             sink_err = self._sink_error_count
+             truncated = self._truncated_count
+             enq_err = self._enqueue_error_count
++            missing = self._compute_missing_locked()
++            meta = dict(self._last_failed_meta)
+             sink = self._sink
+         reasons: list[str] = []
+         if overflow > 0:
+@@ -564,22 +688,28 @@ class AsyncTraceDispatcher:
+             reasons.append(DEGRADED_EVENT_TRUNCATED)
+         if enq_err > 0:
+             reasons.append(DEGRADED_ENQUEUE_ERROR)
++        if missing > 0:
++            reasons.append(DEGRADED_MISSING_EVENTS)
+         notice = serialize_event({
+             "event": "trace_telemetry_degraded",
+             "ts_ms": _now_ms(),
+             "env": _active_env(),
++            "trace_id": meta.get("trace_id"),
++            "request_id": meta.get("request_id"),
++            "operation_uid": meta.get("operation_uid"),
+             "overflow_drop_count": overflow,
+             "sink_error_count": sink_err,
+             "truncated_count": truncated,
+             "enqueue_error_count": enq_err,
+-            "dropped_total": overflow + sink_err + enq_err,
++            "missing_event_count": missing,
++            "dropped_total": overflow + sink_err + enq_err + missing,
+             "degraded_reasons": ",".join(sorted(reasons)) if reasons else None,
+             "telemetry_status": "TELEMETRY_INCOMPLETE",
+         })
+         try:
+             sink(notice)
+         except Exception:
+-            # Never infinite-loop if the sink itself is failing; count is already recorded.
++            # Never infinite-loop when the primary sink is down; counters remain recorded.
+             pass
+ 
+     def _drain_loop(self) -> None:
+@@ -595,8 +725,8 @@ class AsyncTraceDispatcher:
+                 if item is None:
+                     self._maybe_emit_degraded_notice()
+                     break
+-                line, req_state = item
+-                self._emit_line(line, req_state)
++                line, req_state, meta = item
++                self._emit_line(line, req_state, meta)
+                 if self._queue.empty():
+                     self._maybe_emit_degraded_notice()
+             finally:
+@@ -608,10 +738,13 @@ class AsyncTraceDispatcher:
+         while time.monotonic() < deadline:
+             with self._lock:
+                 degraded = self._degraded_pending
+-            if self._queue.empty() and self._queue.unfinished_tasks == 0 and not degraded:
++                pending = self._compute_pending_locked()
++            if self._queue.empty() and self._queue.unfinished_tasks == 0 and pending == 0 and not degraded:
+                 return True
+             time.sleep(0.005)
+-        return self._queue.empty() and self._queue.unfinished_tasks == 0
++        with self._lock:
++            pending = self._compute_pending_locked()
++        return self._queue.empty() and self._queue.unfinished_tasks == 0 and pending == 0
+ 
+     def shutdown(self, timeout_s: float = FLUSH_TIMEOUT_SECONDS) -> None:
+         self.flush(timeout_s=timeout_s)
+@@ -624,6 +757,10 @@ class AsyncTraceDispatcher:
+             pass
+         if worker is not None and worker.is_alive():
+             worker.join(timeout=max(0.01, timeout_s))
++        with self._lock:
++            undelivered = self._compute_pending_locked()
++            if undelivered > 0:
++                self._missing_event_count = max(self._missing_event_count, undelivered)
+ 
+ 
+ _DISPATCHER_LOCK = threading.Lock()
+@@ -685,9 +822,12 @@ def start_request_trace(
+     trace_id = sanitize_trace_id(incoming_trace_id, fallback_request_id=request_id)
+     safe_route = resolve_route_template(route_template)
+     try:
+-        sink_baseline = get_dispatcher().sink_error_count
++        disp = get_dispatcher()
++        sink_baseline = disp.sink_error_count
++        missing_baseline = disp.missing_event_count
+     except Exception:
+         sink_baseline = 0
++        missing_baseline = 0
+     state: dict[str, Any] = {
+         "trace_id": trace_id,
+         "request_id": request_id,
+@@ -696,11 +836,14 @@ def start_request_trace(
+         "route_template": safe_route,
+         "sync_engine": None,
+         "domain": None,
++        "events_enqueued": 0,
++        "events_delivered": 0,
+         "overflow_drop_count": 0,
+         "sink_error_count": 0,
+         "truncated_count": 0,
+         "enqueue_error_count": 0,
+         "_sink_error_baseline": sink_baseline,
++        "_missing_baseline": missing_baseline,
+         "_lock": threading.Lock(),
+         "env": _active_env(),
+     }
+@@ -839,6 +982,7 @@ def _request_degradation_summary(req: dict[str, Any] | None) -> tuple[int, list[
+             "sink_error_count": 0,
+             "truncated_count": 0,
+             "enqueue_error_count": 0,
++            "missing_event_count": 0,
+         }
+     lock = req.get("_lock")
+     if lock is not None:
+@@ -852,11 +996,17 @@ def _request_degradation_summary(req: dict[str, Any] | None) -> tuple[int, list[
+         sink_err = int(req.get("sink_error_count") or 0)
+         truncated = int(req.get("truncated_count") or 0)
+         enq_err = int(req.get("enqueue_error_count") or 0)
++    missing = 0
+     try:
++        disp = get_dispatcher()
+         disp_sink_delta = max(
+-            0, get_dispatcher().sink_error_count - int(req.get("_sink_error_baseline") or 0)
++            0, disp.sink_error_count - int(req.get("_sink_error_baseline") or 0)
+         )
+-        sink_err = max(sink_err, disp_sink_delta)
++        # If the async sink is actively failing (consecutive failures > 0), surface
++        # degradation on subsequent requests too so sink outage cannot hide behind
++        # asynchronous timing.
++        sink_err = max(sink_err, disp_sink_delta, disp.consecutive_sink_failures)
++        missing = max(0, disp.missing_event_count - int(req.get("_missing_baseline") or 0))
+     except Exception:
+         pass
+     reasons: list[str] = []
+@@ -868,12 +1018,15 @@ def _request_degradation_summary(req: dict[str, Any] | None) -> tuple[int, list[
+         reasons.append(DEGRADED_EVENT_TRUNCATED)
+     if enq_err > 0:
+         reasons.append(DEGRADED_ENQUEUE_ERROR)
+-    dropped = overflow + sink_err + enq_err
++    if missing > 0:
++        reasons.append(DEGRADED_MISSING_EVENTS)
++    dropped = overflow + sink_err + enq_err + missing
+     return dropped, sorted(reasons), {
+         "overflow_drop_count": overflow,
+         "sink_error_count": sink_err,
+         "truncated_count": truncated,
+         "enqueue_error_count": enq_err,
++        "missing_event_count": missing,
+     }
+ 
+ 
+@@ -919,19 +1072,26 @@ def emit_trace(event: str, **fields: Any) -> bool:
+             payload.setdefault("sink_error_count", counts["sink_error_count"])
+             payload.setdefault("truncated_count", counts["truncated_count"])
+             payload.setdefault("enqueue_error_count", counts["enqueue_error_count"])
++            payload.setdefault("missing_event_count", counts["missing_event_count"])
+             payload.setdefault("degraded_reasons", ",".join(reasons))
+             payload.setdefault("telemetry_status", "TELEMETRY_INCOMPLETE")
+         return get_dispatcher().enqueue(payload, request_state=req)
+     except Exception:
+         try:
+-            get_dispatcher()._record_enqueue_error(_REQUEST_STATE.get())
++            get_dispatcher()._record_enqueue_error(_REQUEST_STATE.get(), {})
+         except Exception:
+             pass
+         return False
+ 
+ 
+ def finish_request_trace(*, status_code: int) -> tuple[str, int, list[str]]:
+-    """Emit request transport trace event and return (trace_id, dropped_count, degraded_reasons)."""
++    """Emit request transport trace event and return (trace_id, dropped_count, degraded_reasons).
++
++    Never emits ``COMPLETE`` while asynchronous delivery is still in-flight:
++    emits ``ENQUEUED`` when all events so far entered the queue cleanly, or
++    ``TELEMETRY_INCOMPLETE`` whenever any overflow, sink failure, truncation,
++    enqueue error, or missing event is known.
++    """
+     try:
+         req = _REQUEST_STATE.get()
+         if req is None:
+@@ -943,13 +1103,15 @@ def finish_request_trace(*, status_code: int) -> tuple[str, int, list[str]]:
+             stage="response",
+             status_code=int(status_code),
+             duration_ms=elapsed_ms,
++            events_enqueued=int(req.get("events_enqueued") or 0) + 1,
+             dropped_count=dropped if dropped > 0 else None,
+             overflow_drop_count=counts["overflow_drop_count"] if counts["overflow_drop_count"] > 0 else None,
+             sink_error_count=counts["sink_error_count"] if counts["sink_error_count"] > 0 else None,
+             truncated_count=counts["truncated_count"] if counts["truncated_count"] > 0 else None,
+             enqueue_error_count=counts["enqueue_error_count"] if counts["enqueue_error_count"] > 0 else None,
++            missing_event_count=counts["missing_event_count"] if counts["missing_event_count"] > 0 else None,
+             degraded_reasons=",".join(reasons) if reasons else None,
+-            telemetry_status="TELEMETRY_INCOMPLETE" if reasons else "COMPLETE",
++            telemetry_status="TELEMETRY_INCOMPLETE" if reasons else "ENQUEUED",
+         )
+         dropped, reasons, _ = _request_degradation_summary(req)
+         if not enqueued and not reasons:
