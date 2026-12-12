@@ -1,33 +1,36 @@
 diff --git a/docs/architecture/DEV_ARCHITECTURE.md b/docs/architecture/DEV_ARCHITECTURE.md
 new file mode 100644
-index 0000000..c898f40
+index 0000000..8bd12a2
 --- /dev/null
 +++ b/docs/architecture/DEV_ARCHITECTURE.md
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,191 @@
 +# KALLAH API (`Dev_v01`) — Architecture & Baseline Governance Document
 +
 +> **Repository:** `dnatechy/App_api.kallah.in`  
 +> **Branch Scope:** `Dev_v01` ONLY  
 +> **Baseline Commit SHA:** `86d080a829dd0024b361fcb5b51fe814a0749b91` (`2026-12-11 21:31:04 +0530`)  
-+> **Paired POS Baseline:** `mani-baskar/App_Kallah_POS` @ `Dev_v01` (`eac65cbd86dde1778180b3493d840c1e1b2894dc`)  
++> **Paired POS Baseline:** `mani-baskar/App_Kallah_POS` @ `Dev_v01` (`657d031d185d3608e74cf4e13cfba7fe02b98a8c`, `2026-12-12 07:30:42 +0530`)  
 +> **Status:** Wave 0 Documentation Baseline (Zero Runtime / Structural Code Changes Applied)
 +
 +---
 +
 +## 1. Baseline Verification Status (Honest Separation)
 +
-+Unexecuted tests are **never** marked as passed.
++Unexecuted tests and unapplied repository pushes are **never** marked as passed.
 +
 +| Verification Check | Status | Scope / Notes |
 +|---|---|---|
 +| Git HEAD SHA verification (`App_api.kallah.in@Dev_v01`) | **VERIFIED** | `86d080a829dd0024b361fcb5b51fe814a0749b91` |
++| Paired POS Git HEAD SHA verification (`App_Kallah_POS@Dev_v01`) | **VERIFIED** | `657d031d185d3608e74cf4e13cfba7fe02b98a8c` (`fix(dev): keep record sync results visible above details`) |
 +| Python bytecode compile (`python3 -m compileall -q app .ai/tests .ai/scripts`) | **VERIFIED** | Exited `0` with zero syntax errors |
-+| AST route & import dependency extraction (`app/modules/*`) | **VERIFIED** | `166` blueprint routes + `2` root endpoints (`/` & `/check`) = `168` total; `21,063` Python lines |
-+| Isolated Python unit/sync/admin test suites (`60` test files in `.ai/tests/`) | **PENDING_OWNER_EXECUTION** | Flask/SQLAlchemy/PyMySQL venv not present in documentation sandbox; must run on owner Windows/DEV venv |
++| AST route, file-size, BOM, & import dependency extraction (`app/modules/*`) | **VERIFIED** | `166` blueprint routes + `2` root endpoints (`/` & `/check`) = `168` total; `21,063` Python lines; `59` test files in `.ai/tests/`; `2` UTF-8 BOM files identified |
++| Patch cleanliness check (`git apply --check wave0_api_dev.patch` on `86d080a`) | **VERIFIED** | Clean apply on `Dev_v01@86d080a` |
++| Commit & push of Wave 0 docs into original `dnatechy/App_api.kallah.in@Dev_v01` | **PENDING_OWNER_EXECUTION** | Documentation sandbox has no GitHub push credentials; apply `wave0_api_dev.patch` in local `Dev_v01` checkout and push |
++| Isolated Python unit/sync/admin test suites (`59` files via `.ai/scripts/test/run_tests.py`) | **PENDING_OWNER_EXECUTION** | Flask/SQLAlchemy/PyMySQL venv not installed in sandbox (`python3` lacks `pip`); must run on owner Windows/DEV venv before Wave 1A |
 +| Live DEV MariaDB & Cloudflare R2 read-only preflight (`verify_api.py --environment DEV`) | **PENDING_OWNER_EXECUTION** | Requires owner DEV `.env`, MariaDB (`dnatechy_kallah`), and R2 (`kallah-dev`) |
-+| API request latency & sync batch performance baseline | **PENDING_OWNER_EXECUTION** | Must be captured via PowerShell commands in Section 6 before Wave 1A |
-+| Real two-device DEV acceptance suite | **PENDING_OWNER_EXECUTION** | Required Phase 1 exit gate (Wave 1E) before Phase 2 |
-+| Executed checks that failed | **NONE (0 FAILED)** | No executed Wave 0 read-only check failed |
++| API request latency & sync batch performance baseline | **PENDING_OWNER_EXECUTION** | Must be captured via PowerShell commands in Section 6 before structural changes |
++| Real two-device DEV acceptance suite | **PENDING_OWNER_EXECUTION** | Mandatory Phase 1 exit gate (Wave 1E) before Phase 2 |
++| Executed checks that failed | **NONE (`0` FAILED)** | No executed Wave 0 read-only check failed |
 +
 +---
 +
@@ -39,7 +42,7 @@ index 0000000..c898f40
 +| **Gateway Pinning** | `KALLAH_DEPLOY_ENV=dev`; routes via `/dev/api/v1/*`, `X-Kallah-Route: dev`, `X-Kallah-Env: dev`, or `LD-` activation key prefix | `app/__init__.py` enforces `409 ENVIRONMENT_MISMATCH` if `X-Kallah-Env` conflicts with `KALLAH_DEPLOY_ENV`. Zero cross-environment fallback. |
 +| **Database Target** | MariaDB `dnatechy_kallah` via `app/core/database.py` (`_resolve_db_name`) | `KALLAH_DEPLOY_ENV=dev` rejects cross-environment DB access (`RuntimeError`). Local DEV LAN MariaDB enforces TLS by default unless explicitly opted out on private LAN. |
 +| **Object Storage (R2)** | Cloudflare R2 bucket `kallah-dev` via `app/integrations/r2.py` | Strict scoped bucket (`kallah-dev`). Never access `kallah-tst` or `kallah` (PRD). |
-+| **HTTP Contract & Admin Compatibility** | `166` `/api/v1/*` + `/api/v1/admin/*` routes + `/` + `/check`; JSON envelope `{"success": bool, "data"|"error": ..., "request_id": ...}` | Zero URL, HTTP method, payload schema, error code, or Admin compatibility breakage. |
++| **HTTP Contract & Admin Compatibility** | `166` `/api/v1/*` + `/api/v1/admin/*` routes + `/` + `/check`; JSON envelope `{"success": bool, "data"|"error": ..., "request_id": ...}` | Zero URL, HTTP method, payload schema, error code, or Admin compatibility breakage. Trace correlation travels strictly in headers and server logs. |
 +
 +---
 +
@@ -58,12 +61,12 @@ index 0000000..c898f40
 +│         ├── register_error_handlers(app) (app/core/errors.py)                │
 +│         └── registers 15 Flask blueprints (166 routes) + / + /check          │
 +├──────────────────────────────────────────────────────────────────────────────┤
-+│  CORE LAYER (app/core/ — 10 files)                                           │
++│  CORE LAYER (app/core/ — 11 files)                                           │
 +│   config.py (437L) | database.py (111L) | security.py | errors.py            │
 +│   response.py | feature_policy.py (232L) | business_access.py                │
 +│   business_catalog.py | device_crypto.py | device_schema.py | pilot.py       │
-+│   NOTE: No request trace_id propagation, no DB commit/rollback hooks,        │
-+│         no bounded async structured telemetry logger.                        │
++│   NOTE: No request trace_id propagation, no post-commit DB verification      │
++│         hooks, no per-operation ContextVar scope, no bounded async logger.   │
 +├──────────────────────────────────────────────────────────────────────────────┤
 +│  MONOLITHIC & TANGLED MODULE LAYER (app/modules/ — 15 modules, 21,063L)      │
 +│   ├── sync/service.py ................ 5,313 lines (v1 + all 30 v2 domains   │
@@ -86,8 +89,10 @@ index 0000000..c898f40
 +### Actual Existing Structural Pain Points
 +1. **Sync Monolith:** `app/modules/sync/service.py` (`5,313` lines) combines 7 distinct concerns (v1 legacy sync, v2 capability/schema guards, regional/branch settings/work items, 8 inventory domain writers, supplier/CRM writers, financial graph validation/ledgers/writers, and v2 transport orchestrators).
 +2. **Circular Cross-Module Imports:** `sync` imports from 6 sibling business modules while all 6 sibling modules import back from `sync` (detailed in `MODULE_OWNERSHIP_AND_DEPENDENCIES.md`).
-+3. **No Unified End-to-End Traceability:** `g.request_id` is freshly generated per HTTP request and never linked across POS local save, outbox retries, DB commit/rollback events, R2 presign/upload operations, or peer-device pull cursors.
-+4. **BOM Encoding Artifact Observed:** At least one Python file under `app/modules/business_counter/` contains a leading UTF-8 BOM (`U+FEFF`), which caused naive `ast.parse` without `utf-8-sig` to fail (verified during Wave 0 inspection).
++3. **No Unified End-to-End Traceability:** `g.request_id` is freshly generated per HTTP request and never correlated independently per operation across multi-operation batches, retries/replays, post-commit DB completion, R2 presign vs. object verification, or peer pull vs. peer checkpoint confirmation.
++4. **Verified UTF-8 BOM Files:** Two existing Python files carry a leading UTF-8 BOM (`U+FEFF`):
++   - `app/modules/business_counter/dashboard_analytics.py`
++   - `app/modules/sync/operational.py`
 +
 +---
 +
@@ -95,10 +100,10 @@ index 0000000..c898f40
 +
 +Per Safeguard #11, these two known defects are **not** mixed into structural refactors; they are scheduled for separately approved functional patches in **Wave 1D** before Phase 2:
 +
-+1. **Defect 1 — `voidPostedBill` Financial Soft-Delete Tombstone Rejection:**
++1. **Defect `DEF-SYNC-01` — `voidPostedBill` Financial Soft-Delete Tombstone Rejection:**
 +   - **Location:** POS `lib/features/sales/sales_service.dart` (`voidPostedBill`, line 2128) ↔ API `app/modules/sync/service.py` (financial-graph validation).
 +   - **Behavior:** POS emits financial tombstones for voided posted bills, which the current API financial-graph guard rejects. Local bill deletion does not equate to verified hosting or peer-device sync.
-+2. **Defect 2 — `FeatureJsonStore` Permission Key Mismatch & Offline Local-`SYNCED` Fallback:**
++2. **Defect `DEF-SYNC-02` — `FeatureJsonStore` Permission Key Mismatch & Offline Local-`SYNCED` Fallback:**
 +   - **Location:** POS `lib/core/common/feature_json_store.dart` (lines 74, 85, 101) ↔ API `app/modules/devices/system_sync.py` (`REPLICABLE_BRANCH_SETTING_KEYS`).
 +   - **Behavior:** POS writes using `canonicalKey: 'inventory.products.update'` (not present in `InventoryFunctionKeys`) and catches write/offline errors by persisting locally as `sync_status = 'SYNCED'` without enqueuing an outbox command, preventing guaranteed peer delivery of branch print settings.
 +3. **Gateway / Hosting Verification Note (Out of `Dev_v01` Code Scope — Owned by `Hosting_v01`):**
@@ -115,20 +120,31 @@ index 0000000..c898f40
 +│            PROPOSED TARGET ARCHITECTURE (App_api.kallah.in @ Dev_v01)        │
 +├──────────────────────────────────────────────────────────────────────────────┤
 +│  1. CORE FOUNDATION & NON-BLOCKING OBSERVABILITY (Wave 1A)                   │
-+│     ├── app/core/tracing.py : X-Kallah-Trace-Id + persistent operation_uid   │
-+│     │   correlation + bounded async queue logger (strictly redacted,         │
-+│     │   drop-oldest overflow policy, zero blocking on request/tx path)       │
-+│     ├── app/core/database.py : SQLAlchemy engine begin/commit/rollback hooks │
-+│     │   instrumenting BOTH transaction() AND direct get_engine().begin()     │
-+│     └── app/integrations/r2.py : non-blocking R2 operation trace hooks       │
++│     ├── app/core/tracing.py :                                                │
++│     │   - X-Kallah-Trace-Id request/response header propagation              │
++│     │   - ContextVar per-operation correlation scope (independent across     │
++│     │     multi-op batches, retries, replays, and concurrent transactions)   │
++│     │   - Bounded async queue (maxsize=512, <=2048B/event, allowlist         │
++│     │     redaction, failure-isolated daemon drain)                          │
++│     │   - Explicit drop handling: emits trace_telemetry_degraded +           │
++│     │     X-Kallah-Trace-Dropped header; NEVER implies sync success          │
++│     ├── app/core/database.py :                                               │
++│     │   - Connection.info-scoped transaction telemetry + post-DBAPI-commit   │
++│     │     verification: emits db_commit_confirmed ONLY AFTER commit          │
++│     │     succeeds without exception; emits db_commit_failed / db_rollback   │
++│     │     otherwise                                                          │
++│     └── app/integrations/r2.py + media_sync/app_updates :                    │
++│         - Explicitly separates r2_presign_issued from r2_object_verified     │
++│           (and POS-side r2_transfer_verified in Wave 1C)                     │
 +├──────────────────────────────────────────────────────────────────────────────┤
 +│  2. UNCHANGED EXTERNAL ROUTE SURFACE (100% of 168 Endpoints Preserved)       │
 +│     Central catalog & unchanged Flask blueprints (/api/v1/*, /api/v1/admin/*)│
 +├──────────────────────────────────────────────────────────────────────────────┤
 +│  3. DECOMPOSED SYNC ENGINE BEHIND COMPATIBILITY FACADE (Wave 1B)             │
 +│     app/modules/sync/service.py becomes a thin re-export facade delegating:  │
-+│     ├── sync/transport/   : v1 legacy, v2 commands, changes, snapshot,       │
-+│     │                       checkpoints, record_check                        │
++│     ├── sync/transport/   : v1 legacy, v2 commands, changes (peer_pull_      │
++│     │                       served), checkpoints (peer_checkpoint_confirmed),│
++│     │                       snapshot, record_check                           │
 +│     ├── sync/context/     : scope/epoch, capabilities, schema guards, policy │
 +│     ├── sync/domains/     : financial_graph, inventory, suppliers_crm,       │
 +│     │                       settings_regional, work_items                    │
@@ -156,25 +172,35 @@ index 0000000..c898f40
 +python -m compileall -q app .ai/tests .ai/scripts
 +if ($LASTEXITCODE -eq 0) { Write-Output "API_COMPILEALL_OK" }
 +
-+# 3. Capture isolated baseline unit test results & duration (read-only, SQLite fixtures)
-+$env:PYTHONPATH = ".;.ai/scripts"
++# 3. Run the official isolated test suite and measure baseline duration (read-only)
 +$testTiming = Measure-Command {
-+    python -m unittest discover -s .ai/tests -p "test_*.py" -v
++    python .ai/scripts/test/run_tests.py -v
 +}
-+Write-Output ("TEST_EXIT_CODE=" + $LASTEXITCODE)
-+Write-Output ("TEST_DURATION_SECONDS=" + [math]::Round($testTiming.TotalSeconds, 2))
++Write-Output ("API_TEST_EXIT_CODE=" + $LASTEXITCODE)
++Write-Output ("API_TEST_DURATION_SECONDS=" + [math]::Round($testTiming.TotalSeconds, 2))
 +
-+# 4. Optional read-only DEV DB/R2/API preflight (only if local DEV .env is configured)
++# 4. Capture read-only DEV health endpoint latency baseline (10 samples, zero writes)
++$samples = 1..10 | ForEach-Object {
++    $sw = [System.Diagnostics.Stopwatch]::StartNew()
++    $resp = Invoke-WebRequest -Uri "https://api.kallah.in/dev/api/v1/health" -Method GET -UseBasicParsing
++    $sw.Stop()
++    [PSCustomObject]@{ Run = $_; Status = $resp.StatusCode; LatencyMs = $sw.ElapsedMilliseconds }
++}
++$samples | Format-Table -AutoSize
++$avgMs = ($samples | Measure-Object -Property LatencyMs -Average).Average
++Write-Output ("DEV_HEALTH_AVG_MS=" + [math]::Round($avgMs, 1))
++
++# 5. Optional read-only DEV DB/R2/API preflight (only if local DEV .env is configured)
 +# python -B .ai/scripts/hosting/verify_api.py --environment DEV
 +```
 +
-+> **Rule:** Never run DDL, migrations, `git reset --hard`, or `Hosting_v01` deploy commands during baseline capture.
++> **Rule:** Never run DDL, migrations, `git reset --hard`, `git clean -fd`, or `Hosting_v01` deploy commands during baseline capture.
 diff --git a/docs/architecture/DEV_ROLLBACK_RUNBOOK.md b/docs/architecture/DEV_ROLLBACK_RUNBOOK.md
 new file mode 100644
-index 0000000..563d0e4
+index 0000000..dbdfc6d
 --- /dev/null
 +++ b/docs/architecture/DEV_ROLLBACK_RUNBOOK.md
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,87 @@
 +# KALLAH API (`Dev_v01`) — Non-Destructive Rollback Runbook
 +
 +> **Repository:** `dnatechy/App_api.kallah.in`  
@@ -230,8 +256,7 @@ index 0000000..563d0e4
 +
 +# 4. Re-verify bytecode compilation and isolated test suite before pushing
 +python -m compileall -q app .ai/tests .ai/scripts
-+$env:PYTHONPATH = ".;.ai/scripts"
-+python -m unittest discover -s .ai/tests -p "test_*.py" -v
++python .ai/scripts/test/run_tests.py -v
 +
 +# 5. Push forward revert commit to origin/Dev_v01 ONLY
 +git push origin Dev_v01
@@ -265,7 +290,7 @@ index 0000000..563d0e4
 +- [ ] `Hosting_v01`, `Test_v01`, `prd_v01`, `Publish`, and shared `.env` show zero diff
 diff --git a/docs/architecture/MODULE_OWNERSHIP_AND_DEPENDENCIES.md b/docs/architecture/MODULE_OWNERSHIP_AND_DEPENDENCIES.md
 new file mode 100644
-index 0000000..6012a6a
+index 0000000..ae34449
 --- /dev/null
 +++ b/docs/architecture/MODULE_OWNERSHIP_AND_DEPENDENCIES.md
 @@ -0,0 +1,98 @@
@@ -366,7 +391,7 @@ index 0000000..6012a6a
 +1. `app/core/*` and `app/integrations/*` MUST **never** import from `app/modules/*`.
 +2. `app/modules/sync/*` domain writers MUST NOT circularly import from HTTP route modules (e.g., removing `from app.modules.business_counter.routes import query` inside `sync/routes.py` by moving the shared `query()` validator to a shared helper).
 +3. `devices` and `platform_admin` share device-management primitives via a lower-level shared helper rather than importing each other's top-level services.
-+4. `app/modules/sync/service.py` remains as a thin compatibility facade so all 60 existing test files and external callers continue passing without signature breakage.
++4. `app/modules/sync/service.py` remains as a thin compatibility facade so all 59 existing test files and external callers continue passing without signature breakage.
 diff --git a/docs/architecture/ROUTE_CATALOG.md b/docs/architecture/ROUTE_CATALOG.md
 new file mode 100644
 index 0000000..70f37d9
@@ -655,15 +680,16 @@ index 0000000..70f37d9
 +
 diff --git a/docs/architecture/SYNC_DOMAIN_REGISTRY.md b/docs/architecture/SYNC_DOMAIN_REGISTRY.md
 new file mode 100644
-index 0000000..5490f36
+index 0000000..d16ad13
 --- /dev/null
 +++ b/docs/architecture/SYNC_DOMAIN_REGISTRY.md
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,97 @@
 +# KALLAH API (`Dev_v01`) — Sync Domain Registry & Trace Coverage Matrix
 +
 +> **Repository:** `dnatechy/App_api.kallah.in`  
 +> **Branch Scope:** `Dev_v01` ONLY  
 +> **Baseline Commit SHA:** `86d080a829dd0024b361fcb5b51fe814a0749b91` (`2026-12-11 21:31:04 +0530`)  
++> **Paired POS Baseline:** `mani-baskar/App_Kallah_POS` @ `Dev_v01` (`657d031d185d3608e74cf4e13cfba7fe02b98a8c`)  
 +> **Contract Version:** `V2_CONTRACT_VERSION = 2` (`V2_SCHEMA_MIN = 7`, `V2_SCHEMA_MAX = 11`, `V2_FILTER_VERSION = 1`, `V2_MAX_COMMANDS = 20`, `V2_MAX_CHANGES = 50`, `V2_MAX_SNAPSHOT_ITEMS = 5000`)
 +
 +---
@@ -675,10 +701,10 @@ index 0000000..5490f36
 +| Sync Engine Category | Actual API Module(s) | Existing Endpoints (Unchanged) | Backing Tables / Storage | Current Traceability Status |
 +|---|---|---|---|---|
 +| **1. System Sync** | `devices` (`system_sync.py`, `service.py`) | `GET /api/v1/devices/system-sync`, `/devices/status`, `/devices/activate`, `/devices/activation-check`, `/devices/secret-access/*` | Device registration, policy/entitlement tables, `ops_device_commands` | `g.request_id` only; no persistent trace correlation |
-+| **2. Business Transaction Sync (v2)** | `sync` (`service.py`, `business/module_graphs.py`, `business/customers.py`) | `GET /api/v1/sync/v2/capabilities`, `POST /sync/v2/commands`, `GET /sync/v2/changes`, `POST /sync/v2/checkpoints`, `GET /sync/v2/snapshot`, `POST /sync/v2/record-check` | `ops_replica_log`, `syn_replica_identity`, `syn_replica_checkpoints`, `org_tenants` (`replica_epoch`, `replica_floor_seq`, `replica_head_seq`) + canonical business tables | Idempotent `record_uid` (`operation_uid`) exists in DB, but no unified trace log or DB tx hook |
-+| **3. Financial Sync (Canonical Graph inside v2 + Legacy Phase 1)** | `sync` (`service.py` lines 2653–4303), `phase1`, `business_counter` | `POST /api/v1/sync/v2/commands`, `POST /sync/v2/record-check`, `GET /sync/operational/sales/changes`, `/api/v1/phase1/*` | Canonical sales, payments, cash register, returns, credit obligation tables + `ops_replica_log` | Atomic SQLAlchemy tx exists; no structured commit/rollback/rejection stage trace |
-+| **4. Settings & Regional Sync** | `sync` (`_v2_apply_branch_settings`, `_v2_apply_regional_name`), `devices` (`REPLICABLE_BRANCH_SETTING_KEYS`) | `POST /api/v1/sync/v2/commands`, `GET /sync/v2/changes`, `GET /devices/system-sync` | `ops_branch_settings`, regional names table (`20261208_regional_names.sql`) | Replicable key allowlist exists; Defect #2 affects POS print-settings enqueueing |
-+| **5. Media & Voice Sync (R2)** | `media_sync` (`service.py`), `voice_models` (`service.py`) | `POST /api/v1/media/upload-url`, `POST/GET /media/manifest`, `POST /media/download-url`, `GET /media/catalog/search`, `/voice-models/*` | Media manifest tables + Cloudflare R2 (`kallah-dev`) | No R2 presign/upload/download trace checkpoints |
++| **2. Business Transaction Sync (v2)** | `sync` (`service.py`, `business/module_graphs.py`, `business/customers.py`) | `GET /api/v1/sync/v2/capabilities`, `POST /sync/v2/commands`, `GET /sync/v2/changes`, `POST /sync/v2/checkpoints`, `GET /sync/v2/snapshot`, `POST /sync/v2/record-check` | `ops_replica_log`, `syn_replica_identity`, `syn_replica_checkpoints`, `org_tenants` (`replica_epoch`, `replica_floor_seq`, `replica_head_seq`) + canonical business tables | Idempotent `record_uid` (`operation_uid`) exists in DB, but no unified trace log, post-commit verification, or per-operation scope |
++| **3. Financial Sync (Canonical Graph inside v2 + Legacy Phase 1)** | `sync` (`service.py` lines 2653–4303), `phase1`, `business_counter` | `POST /api/v1/sync/v2/commands`, `POST /sync/v2/record-check`, `GET /sync/operational/sales/changes`, `/api/v1/phase1/*` | Canonical sales, payments, cash register, returns, credit obligation tables + `ops_replica_log` | Atomic SQLAlchemy tx exists; no post-commit confirmation / rollback / guard-rejection trace |
++| **4. Settings & Regional Sync** | `sync` (`_v2_apply_branch_settings`, `_v2_apply_regional_name`), `devices` (`REPLICABLE_BRANCH_SETTING_KEYS`) | `POST /api/v1/sync/v2/commands`, `GET /sync/v2/changes`, `GET /devices/system-sync` | `ops_branch_settings`, regional names table (`20261208_regional_names.sql`) | Replicable key allowlist exists; Defect `DEF-SYNC-02` affects POS print-settings enqueueing |
++| **5. Media & Voice Sync (R2)** | `media_sync` (`service.py`), `voice_models` (`service.py`) | `POST /api/v1/media/upload-url`, `POST/GET /media/manifest`, `POST /media/download-url`, `GET /media/catalog/search`, `/voice-models/*` | Media manifest tables + Cloudflare R2 (`kallah-dev`) | No separation between presign issuance vs. object verification in trace logs |
 +| **6. Infrastructure & Operational Read Sync** | `sync` (`operational.py`, `dashboard_sources.py`, `module_sources.py`, `sales_changes.py`), `sync` (v1 legacy), `app_updates` | `GET /sync/operational/policy`, `/policy-v2`, `/lease`, `/dashboard/<kind>`, `/customers/<mode>`, `/entities/<domain>`, `/sync/bootstrap`, `/sync/push`, `/sync/pull`, `/app-updates/latest` | Policy leases, `ops_sync_operations` (v1), R2 app-update manifests (`kallah-dev`) | No trace correlation linking lease/policy/update checks to sync failures |
 +
 +---
@@ -691,14 +717,7 @@ index 0000000..5490f36
 +- `work_items` — Shared branch maintenance/work queue items
 +
 +### B. Inventory Domains (`V2_INVENTORY_DOMAINS` — 8)
-+- `inv_unit` — Units of measure
-+- `inv_category` — Product categories
-+- `inv_product` — Catalog products
-+- `inv_branch_item` — Branch-scoped item pricing/configuration
-+- `inv_stock_movement` — Stock ledger adjustments & movements (with row lock)
-+- `inv_unit_conversion` — Unit conversion factors
-+- `inv_stock_reservation` — Reserved stock balances
-+- `inv_stock_cost` — Stock costing records
++- `inv_unit`, `inv_category`, `inv_product`, `inv_branch_item`, `inv_stock_movement`, `inv_unit_conversion`, `inv_stock_reservation`, `inv_stock_cost`
 +
 +### C. Business & Financial Module Domains (`V2_MODULE_DOMAINS` — 15)
 +- **Financial Graph Domains:** `sales_document`, `order_document`, `purchase_document`, `return_document`, `cash_register`, `credit_obligation`, `expense_entry`
@@ -711,21 +730,21 @@ index 0000000..5490f36
 +- `regional_name_customer` (parent: `customer`)
 +- `regional_name_supplier` (parent: `supplier`)
 +
-+> **Total Verified v2 Sync Domains:** `3 + 8 + 15 + 4 = 30` domains, mapped across `18` page stream filters in `V2_PAGE_DOMAINS` (`customers`, `people`, `suppliers`, `sales`, `orders`, `purchase`, `returns`, `cash`, `credit`, `credit_dues`, `expenses`, `employees`, `branches`, `assets`, `reports`, `dashboard`, `administration`, `inventory`).
++> **Total Verified v2 Sync Domains:** `3 + 8 + 15 + 4 = 30` domains across `18` page streams in `V2_PAGE_DOMAINS`.
 +
 +---
 +
-+## 3. Persistent Correlation Keys (Already Persisted — Zero DDL Needed for Wave 1A)
++## 3. Persistent Operation Correlation Contract (Zero DDL Required for Wave 1A)
 +
-+To correlate retries, app restarts, and peer-device pulls durably without breaking MariaDB schema parity:
++Multi-operation batches (up to `20` commands per `POST /sync/v2/commands` or `POST /sync/push`), retries, replays, app restarts, and concurrent transactions MUST maintain **independent per-operation correlation** via `ContextVar` + SQLAlchemy `Connection.info` (never a single shared mutable attribute on Flask `g`):
 +
 +| Correlation Key | POS Persistent Store (SQLCipher) | API Persistent Store (MariaDB `dnatechy_kallah`) | Lifecycle Role |
 +|---|---|---|---|
-+| `operation_uid` | `syn_replica_commands.record_uid` | `ops_replica_log.record_uid` (v2) / `ops_sync_operations.operation_id` (v1) | Survives retries, app restarts, and duplicate replays; primary durable correlation anchor |
-+| `installation_uid` + `local_seq` | `syn_replica_commands.(installation_uid, local_seq)` | `ops_replica_log.(installation_uid, local_seq)` | Guarantees per-device ordering and idempotency conflict detection |
-+| `aggregate_kind` + `aggregate_uid` | `syn_replica_commands.(aggregate_kind, aggregate_uid)` | `ops_replica_log.(aggregate_kind, aggregate_uid)` | Links every entity mutation (e.g., sale bill, customer, product) across devices |
-+| `change_seq` + `result_revision` | `syn_replica_checkpoints.applied_seq` & `syn_replica_identity.server_revision` | `ops_replica_log.(change_seq, result_revision)` | Links committed server writes directly to **Peer-Device Pull** (`GET /sync/v2/changes`) |
-+| `X-Kallah-Trace-Id` *(Proposed Wave 1A)* | Generated per sync batch/action; echoed in HTTP headers | Read/minted in `before_request`, echoed in `after_request` header, logged with `operation_uid` | Links individual HTTP attempts, DB commit/rollback events, and R2 operations |
++| `operation_uid` | `syn_replica_commands.record_uid` | `ops_replica_log.record_uid` (v2) / `ops_sync_operations.operation_id` (v1) | Durable anchor surviving retries, duplicate replays (`REPLAYED` vs `APPLIED`), and app restarts |
++| `installation_uid` + `local_seq` | `syn_replica_commands.(installation_uid, local_seq)` | `ops_replica_log.(installation_uid, local_seq)` | Per-device monotonic ordering and idempotency conflict detection |
++| `aggregate_kind` + `aggregate_uid` | `syn_replica_commands.(aggregate_kind, aggregate_uid)` | `ops_replica_log.(aggregate_kind, aggregate_uid)` | Entity-level tracking across devices (e.g., bill, payment, customer, product) |
++| `change_seq` + `result_revision` | `syn_replica_checkpoints.applied_seq` & `syn_replica_identity.server_revision` | `ops_replica_log.(change_seq, result_revision)` | Links committed writes to `peer_pull_served` and `peer_checkpoint_confirmed` |
++| `X-Kallah-Trace-Id` *(Proposed Wave 1A)* | Generated per sync batch/action; echoed in HTTP headers | Read/minted in `before_request`, echoed in `after_request` header, bound to each per-operation scope | Correlates a specific HTTP attempt with each independent operation inside the batch |
 +
 +---
 +
@@ -738,13 +757,27 @@ index 0000000..5490f36
 +
 +---
 +
-+## 5. PROPOSED TARGET 6-Checkpoint Trace Coverage Matrix (Not Yet Applied)
++## 5. PROPOSED TARGET Precision Checkpoint & Failure-Truth Matrix (Not Yet Applied)
 +
-+| Sync Engine / Domain Group | 1. Local Save (POS) | 2. Outbox (POS) | 3. API Transport (POS+API) | 4. DB Commit / Rollback (API) | 5. R2 Operation (API+POS) | 6. Peer-Device Pull (API+POS) |
++Every checkpoint distinguishes **attempted/issued** states from **actually committed/verified** states, and **explicitly handles dropped diagnostic events**:
++
++| Checkpoint | Exact Semantic Guarantee (Strict Truth Rule) |
++|---|---|
++| **1. Local Save (POS)** | Recorded only after atomic SQLCipher local write transaction succeeds. |
++| **2. Outbox (POS)** | Recorded only after `syn_replica_commands` row (`operation_uid`, `local_seq`, `request_hash`) is durably committed in SQLCipher. |
++| **3. API Transport (POS+API)** | Records HTTP method, route, status code, duration, `X-Kallah-Trace-Id`, and `X-Request-ID`. Does NOT imply DB commit or peer delivery. |
++| **4. DB Transaction Commit / Rollback (API)** | `db_commit_confirmed` is emitted **ONLY AFTER** the underlying DBAPI commit returns cleanly without exception; otherwise `db_commit_failed` or `db_rollback` is emitted with per-operation `operation_uid` + `attempt_outcome` (`APPLIED`, `REPLAYED`, `REJECTED`, `CONFLICT`, `ROLLED_BACK`). |
++| **5. R2 Operations (Separated into 3 Sub-Stages)** | **5a. `r2_presign_issued`** (API issued presigned URL — does NOT prove transfer) · **5b. `r2_object_verified`** (API confirmed object existence/ETag/SHA-256 in `kallah-dev`) · **5c. `r2_transfer_verified`** (POS verified actual HTTP PUT upload or GET download + checksum, Wave 1C). |
++| **6. Peer-Device Pull (Separated into 3 Sub-Stages)** | **6a. `peer_pull_served`** (API `v2_changes` served rows with `origin_operation_uid` + `change_seq` — does NOT prove peer write) · **6b. `peer_sqlite_committed`** (Peer POS atomically committed rows into SQLCipher, Wave 1C) · **6c. `peer_checkpoint_confirmed`** (Peer POS posted `applied_seq >= change_seq` to `POST /sync/v2/checkpoints` and API DB commit succeeded). |
++| **Dropped-Event Safety Rule** | If the bounded async trace queue drops events, API emits `trace_telemetry_degraded` + `X-Kallah-Trace-Dropped` header and POS Sync Inspector marks the trace **`TELEMETRY_INCOMPLETE`**. Missing or dropped diagnostic events MUST **never** be interpreted as sync success; durable DB/receipt/checkpoint truth always governs sync state. |
++
++### Target Sync-Engine Coverage Matrix (All 6 Engines)
++
++| Sync Engine / Domain Group | 1. Local Save | 2. Outbox | 3. API Transport | 4. Post-Commit DB | 5a/b/c. R2 Presign vs Verify | 6a/b/c. Pull Served vs SQLite Commit vs Checkpoint |
 +|---|---|---|---|---|---|---|
-+| **System Sync** (activation, status, policy, device commands) | Local policy/device state save | Device ack / secret request | `X-Kallah-Trace-Id` on `/devices/*` | SQLAlchemy begin/commit/rollback | N/A | Policy/command refresh on peer |
-+| **Business Transaction Sync** (Inventory, Customers, Suppliers, CRM, Ops) | Atomic SQLCipher write | `syn_replica_commands` enqueue/retry | `X-Kallah-Trace-Id` on `/sync/v2/*` | `ops_replica_log` commit/rollback + `operation_uid` | N/A | `/sync/v2/changes` + `change_seq` + checkpoint |
-+| **Financial Sync** (Sales, Payments, Cash, Returns, Credit, Purchases) | Atomic SQLCipher financial tx | `syn_replica_commands` + `request_hash` | `X-Kallah-Trace-Id` on `/sync/v2/commands` & `/record-check` | Atomic financial graph commit/rollback + guard reject reason | N/A | Peer `/sync/v2/changes` + `/sync/v2/record-check` parity |
-+| **Settings & Regional Sync** (`branch_settings`, regional names) | Atomic SQLCipher setting/name write | `syn_replica_commands` enqueue/retry | `X-Kallah-Trace-Id` + `X-Kallah-Regional-Names` | `ops_branch_settings` / regional table commit/rollback | N/A | Peer `/sync/v2/changes` + `/devices/system-sync` |
-+| **Media & Voice Sync** (product images, logos, receipt fonts, voice) | Local file/manifest metadata save | Media sync queue state | `X-Kallah-Trace-Id` on `/media/*` & `/voice-models/*` | Media manifest DB commit/rollback | `kallah-dev` presign PUT/GET + upload/download verify | Peer manifest fetch + R2 download verify |
-+| **Infrastructure Sync** (leases, capabilities, v1 legacy, app updates) | Local lease/cache persistence | v1 ops / lease renewal | `X-Kallah-Trace-Id` on `/sync/operational/*`, `/sync/*`, `/app-updates/*` | Read/write tx hook | `kallah-dev` update manifest & installer presign | Peer capability/lease/update verification |
++| **System Sync** (`/devices/*`) | POS policy/device save | Device ack / secret req | `X-Kallah-Trace-Id` | Post-commit / rollback | N/A | Policy/command refresh + local commit |
++| **Business Transaction Sync** (Inventory, Customers, Suppliers, CRM, Ops) | Atomic SQLCipher write | `syn_replica_commands` | `X-Kallah-Trace-Id` | Per-op `ops_replica_log` post-commit | N/A | `peer_pull_served` → `peer_sqlite_committed` → `peer_checkpoint_confirmed` |
++| **Financial Sync** (Sales, Payments, Cash, Returns, Credit, Purchases, Phase 1) | Atomic SQLCipher financial tx | `syn_replica_commands` + `request_hash` | `X-Kallah-Trace-Id` | Per-op atomic graph post-commit / guard reject | N/A | `peer_pull_served` → `peer_sqlite_committed` → `peer_checkpoint_confirmed` + `/record-check` |
++| **Settings & Regional Sync** (`branch_settings`, 4 regional domains) | Atomic SQLCipher write | `syn_replica_commands` | `X-Kallah-Trace-Id` | Per-op post-commit | N/A | `peer_pull_served` → `peer_sqlite_committed` → `peer_checkpoint_confirmed` |
++| **Media & Voice Sync** (`/media/*`, `/voice-models/*`) | Local metadata save | Media queue state | `X-Kallah-Trace-Id` | Manifest post-commit | `r2_presign_issued` vs `r2_object_verified` vs `r2_transfer_verified` | Peer manifest pull → R2 download verify → local commit |
++| **Infrastructure Sync** (`/sync/operational/*`, legacy v1 `/sync/*`, `/app-updates/*`) | Local lease/cache save | v1 ops / lease renewal | `X-Kallah-Trace-Id` | Per-op post-commit | `r2_object_verified` + `r2_presign_issued` (`app_updates`) | Peer lease/capability/update verification |

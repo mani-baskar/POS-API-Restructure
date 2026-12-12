@@ -2,7 +2,7 @@
 
 > **Repository:** `mani-baskar/App_Kallah_POS`  
 > **Branch Scope:** `Dev_v01` ONLY  
-> **Locked Wave 0 Baseline SHA:** `eac65cbd86dde1778180b3493d840c1e1b2894dc`  
+> **Locked Wave 0 Baseline SHA:** `657d031d185d3608e74cf4e13cfba7fe02b98a8c` (`2026-12-12 07:30:42 +0530`)  
 > **Safety Mandate (Safeguards #2, #3, #14):** Rollback MUST strictly preserve existing SQLCipher encrypted databases, encryption keys, device activation state, signed offline leases (`sys_policy_leases`), and all pending outbox records (`syn_replica_commands`).
 
 ---

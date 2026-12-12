@@ -53,8 +53,7 @@ git revert --no-edit <WAVE_COMMIT_SHA>
 
 # 4. Re-verify bytecode compilation and isolated test suite before pushing
 python -m compileall -q app .ai/tests .ai/scripts
-$env:PYTHONPATH = ".;.ai/scripts"
-python -m unittest discover -s .ai/tests -p "test_*.py" -v
+python .ai/scripts/test/run_tests.py -v
 
 # 5. Push forward revert commit to origin/Dev_v01 ONLY
 git push origin Dev_v01

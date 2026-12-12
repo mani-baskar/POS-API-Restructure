@@ -95,4 +95,4 @@
 1. `app/core/*` and `app/integrations/*` MUST **never** import from `app/modules/*`.
 2. `app/modules/sync/*` domain writers MUST NOT circularly import from HTTP route modules (e.g., removing `from app.modules.business_counter.routes import query` inside `sync/routes.py` by moving the shared `query()` validator to a shared helper).
 3. `devices` and `platform_admin` share device-management primitives via a lower-level shared helper rather than importing each other's top-level services.
-4. `app/modules/sync/service.py` remains as a thin compatibility facade so all 60 existing test files and external callers continue passing without signature breakage.
+4. `app/modules/sync/service.py` remains as a thin compatibility facade so all 59 existing test files and external callers continue passing without signature breakage.

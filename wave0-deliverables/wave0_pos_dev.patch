@@ -1,6 +1,6 @@
 diff --git a/docs/architecture/DEV_ROLLBACK_RUNBOOK.md b/docs/architecture/DEV_ROLLBACK_RUNBOOK.md
 new file mode 100644
-index 0000000..72c4e32
+index 0000000..b6b0fd5
 --- /dev/null
 +++ b/docs/architecture/DEV_ROLLBACK_RUNBOOK.md
 @@ -0,0 +1,90 @@
@@ -8,7 +8,7 @@ index 0000000..72c4e32
 +
 +> **Repository:** `mani-baskar/App_Kallah_POS`  
 +> **Branch Scope:** `Dev_v01` ONLY  
-+> **Locked Wave 0 Baseline SHA:** `eac65cbd86dde1778180b3493d840c1e1b2894dc`  
++> **Locked Wave 0 Baseline SHA:** `657d031d185d3608e74cf4e13cfba7fe02b98a8c` (`2026-12-12 07:30:42 +0530`)  
 +> **Safety Mandate (Safeguards #2, #3, #14):** Rollback MUST strictly preserve existing SQLCipher encrypted databases, encryption keys, device activation state, signed offline leases (`sys_policy_leases`), and all pending outbox records (`syn_replica_commands`).
 +
 +---
@@ -96,16 +96,16 @@ index 0000000..72c4e32
 +- [ ] `Tst_v01` and `Prd_v01` show zero changes
 diff --git a/docs/architecture/DEV_SYNC_AND_UI_ARCHITECTURE.md b/docs/architecture/DEV_SYNC_AND_UI_ARCHITECTURE.md
 new file mode 100644
-index 0000000..e32503a
+index 0000000..979f728
 --- /dev/null
 +++ b/docs/architecture/DEV_SYNC_AND_UI_ARCHITECTURE.md
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,196 @@
 +# KALLAH POS (`Dev_v01`) — Sync & UI Architecture Governance Document
 +
 +> **Repository:** `mani-baskar/App_Kallah_POS`  
 +> **Branch Scope:** `Dev_v01` ONLY  
-+> **Baseline Commit SHA:** `eac65cbd86dde1778180b3493d840c1e1b2894dc` (`2026-12-11 21:32:40 +0530`)  
-+> **Paired API Baseline:** `dnatechy/App_api.kallah.in` @ `Dev_v01` (`86d080a829dd0024b361fcb5b51fe814a0749b91`)  
++> **Baseline Commit SHA:** `657d031d185d3608e74cf4e13cfba7fe02b98a8c` (`2026-12-12 07:30:42 +0530` — `fix(dev): keep record sync results visible above details`)  
++> **Paired API Baseline:** `dnatechy/App_api.kallah.in` @ `Dev_v01` (`86d080a829dd0024b361fcb5b51fe814a0749b91`, `2026-12-11 21:31:04 +0530`)  
 +> **Release Channel Pin:** `lib/core/config/release_channel.dart` → `const releaseChannel = 'dev';`  
 +> **Status:** Wave 0 Documentation Baseline (Zero Runtime / Structural Code Changes Applied)
 +
@@ -113,18 +113,20 @@ index 0000000..e32503a
 +
 +## 1. Baseline Verification Status (Honest Separation)
 +
-+Unexecuted tests are **never** marked as passed.
++Unexecuted tests and unapplied repository pushes are **never** marked as passed.
 +
 +| Verification Check | Status | Scope / Notes |
 +|---|---|---|
-+| Git HEAD SHA verification (`App_Kallah_POS@Dev_v01`) | **VERIFIED** | `eac65cbd86dde1778180b3493d840c1e1b2894dc` |
-+| Static repository & file-size inventory (`lib/**/*.dart`, `test/*_test.dart`) | **VERIFIED** | `145,585` Dart lines across `lib/`; `34` test files in `test/`; `releaseChannel = 'dev'` verified |
++| Git HEAD SHA verification (`App_Kallah_POS@Dev_v01`) | **VERIFIED** | `657d031d185d3608e74cf4e13cfba7fe02b98a8c` (updated from prior `eac65cb`) |
++| Static repository & file-size inventory (`lib/**/*.dart`, `test/*_test.dart`) | **VERIFIED** | `145,597` Dart lines across `lib/`; `35` test files in `test/`; `releaseChannel = 'dev'` verified |
 +| SQLCipher & local sync table schema verification (`app_database.dart`, `database_tables.dart`) | **VERIFIED** | SQLCipher `PRAGMA key` active; `syn_replica_commands`, `syn_replica_checkpoints`, `syn_replica_identity`, `sys_policy_leases` verified |
-+| `flutter analyze` | **PENDING_OWNER_EXECUTION** | Flutter/Dart SDK not installed in documentation sandbox; must run on owner Windows machine |
-+| `flutter test` (`34` test files) | **PENDING_OWNER_EXECUTION** | Must run via PowerShell commands in Section 6 before Wave 1C |
++| Patch cleanliness check (`git apply --check wave0_pos_dev.patch` on `657d031`) | **VERIFIED** | Clean apply on `Dev_v01@657d031` |
++| Commit & push of Wave 0 docs into original `mani-baskar/App_Kallah_POS@Dev_v01` | **PENDING_OWNER_EXECUTION** | Documentation sandbox has no GitHub push credentials; apply `wave0_pos_dev.patch` in local `Dev_v01` checkout and push |
++| `flutter analyze` | **PENDING_OWNER_EXECUTION** | Flutter/Dart SDK not installed in sandbox; must run on owner Windows machine before structural changes |
++| `flutter test` (`35` test files) | **PENDING_OWNER_EXECUTION** | Must run via PowerShell commands in Section 6 before structural changes |
 +| Local billing/save/sync performance baseline | **PENDING_OWNER_EXECUTION** | Must be captured on owner DEV device before Wave 1C |
 +| Real two-device DEV acceptance suite (Android + Windows/Tablet) | **PENDING_OWNER_EXECUTION** | Mandatory Phase 1 exit gate (Wave 1E) before Phase 2 UI restructuring |
-+| Executed checks that failed | **NONE (0 FAILED)** | No executed Wave 0 read-only check failed |
++| Executed checks that failed | **NONE (`0` FAILED)** | No executed Wave 0 read-only check failed |
 +
 +---
 +
@@ -140,7 +142,7 @@ index 0000000..e32503a
 +
 +---
 +
-+## 3. ACTUAL EXISTING ARCHITECTURE (`Dev_v01@eac65cb`)
++## 3. ACTUAL EXISTING ARCHITECTURE (`Dev_v01@657d031`)
 +
 +This section documents the POS codebase **as it actually exists today**, before any Wave 1 or Phase 2 changes.
 +
@@ -148,8 +150,10 @@ index 0000000..e32503a
 +┌──────────────────────────────────────────────────────────────────────────────┐
 +│            ACTUAL EXISTING POS ARCHITECTURE (App_Kallah_POS @ Dev_v01)       │
 +├──────────────────────────────────────────────────────────────────────────────┤
-+│  PRESENTATION LAYER (Monolithic Feature Pages — 145,585 total Dart lines)    │
++│  PRESENTATION LAYER (Monolithic Feature Pages — 145,597 total Dart lines)    │
 +│   ├── lib/app.dart (3,204L) + lib/menu/ + lib/ui_kit/ + lib/core/widgets/    │
++│   │    (657d031 updated lib/ui_kit/ui_kit.dart dialog visibility for single- │
++│   │     record cloud sync checks)                                            │
 +│   └── lib/features/ (17 feature folders — UI, dialogs, state & DB mixed):    │
 +│        sales_new_bill_page.dart (4,607L) | assets_page.dart (3,924L)         │
 +│        credit_dues_page.dart (3,634L)    | employees_page.dart (3,586L)      │
@@ -195,7 +199,7 @@ index 0000000..e32503a
 +
 +> **Notice:** Nothing in this section has been implemented yet. **Phase 1 (Wave 1C)** requires Pre-Wave Change Manifest approval. **Phase 2 (POS UI Separation)** remains strictly locked until Phase 1 structural refactoring, Wave 1D defect fixes, and Wave 1E real two-device DEV acceptance evidence are approved.
 +
-+### A. Phase 1 Target — POS Sync Engine Decomposition & 6-Checkpoint Sync Inspector (Wave 1C)
++### A. Phase 1 Target — POS Sync Engine Decomposition & Precision Sync Inspector (Wave 1C)
 +
 +```text
 +┌──────────────────────────────────────────────────────────────────────────────┐
@@ -204,17 +208,23 @@ index 0000000..e32503a
 +│  ControllingEngine & BusinessTransactionEngine (Thin Compatibility Facades)  │
 +│    ├── Outbox & Idempotency Adapter (syn_replica_commands durable anchor:    │
 +│    │    operation_uid + installation_uid + local_seq + request_hash)         │
-+│    ├── Transport Adapter (attaches X-Kallah-Trace-Id, parses echoed header)  │
++│    ├── Transport Adapter (attaches X-Kallah-Trace-Id, reads echoed header    │
++│    │    and X-Kallah-Trace-Dropped warning header)                           │
 +│    ├── Engine / Domain Sync Adapters (all 6 engines traced):                 │
 +│    │    System | Business | Infrastructure | Media | Settings | Financial    │
 +│    ├── Cloud Parity & Recovery Adapter (reuses /sync/v2/record-check)        │
-+│    └── Bounded Async Redacted Trace Store (non-blocking, fixed cap,          │
-+│         zero keys/tokens/PII, never blocks billing or SQLCipher tx)          │
++│    └── Bounded Async Redacted Trace Store (fixed cap, non-blocking, zero     │
++│         keys/tokens/PII; explicit dropped-event counter -> TELEMETRY_        │
++│         INCOMPLETE badge, NEVER falsely marks sync as VERIFIED/SYNCED)       │
 +│              │                                                               │
 +│              ▼                                                               │
-+│        In-App Sync Inspector (6-Checkpoint Waterfall:                        │
-+│        1. Local Save -> 2. Outbox -> 3. API Transport ->                     │
-+│        4. DB Commit/Rollback -> 5. R2 Operation -> 6. Peer-Device Pull)      │
++│        In-App Sync Inspector (Precision Checkpoint Waterfall):               │
++│        1. Local Save (post SQLCipher tx commit)                              │
++│        2. Outbox (syn_replica_commands committed + retry/replay count)       │
++│        3. API Transport (X-Kallah-Trace-Id + HTTP status)                    │
++│        4. DB Commit/Rollback (post-commit confirmed vs failed/rolled back)   │
++│        5. R2 Presign Issued vs Object Verified vs Transfer Verified          │
++│        6. Peer Pull Served vs Peer SQLite Committed vs Checkpoint Confirmed  │
 +└──────────────────────────────────────────────────────────────────────────────┘
 +```
 +
@@ -241,9 +251,9 @@ index 0000000..e32503a
 +2. Application restart recovery preserving SQLCipher data, device activation, and pending `syn_replica_commands`
 +3. Duplicate retry idempotency (zero duplicate bills, payments, or stock movements)
 +4. Multi-device conflict handling & single-record cloud parity recovery
-+5. Media / receipt font R2 (`kallah-dev`) sync & branch print-settings sync across both devices
++5. Media / receipt font R2 (`kallah-dev`) presign + actual upload/download verification & branch print-settings sync across both devices
 +6. Excel data import (`data_import_service.dart`) and local export integrity
-+7. Full 6-checkpoint trace verification across System, Business, Infrastructure, Media, Settings, and Financial Sync
++7. Full checkpoint trace verification across System, Business, Infrastructure, Media, Settings, and Financial Sync (including verifying `peer_pull_served` vs. `peer_sqlite_committed` vs. `peer_checkpoint_confirmed`, and verifying dropped telemetry surfaces `TELEMETRY_INCOMPLETE` without falsifying sync status)
 +
 +---
 +
@@ -252,21 +262,21 @@ index 0000000..e32503a
 +Run these **read-only** PowerShell commands inside your local `App_Kallah_POS` checkout (on `Dev_v01`) to capture the locked Wave 0 baseline before any code edits:
 +
 +```powershell
-+# 1. Verify branch, exact HEAD SHA, release channel pin, and clean tree (read-only)
++# 1. Verify branch, exact HEAD SHA (expect 657d031...), release channel pin, and clean tree
 +git rev-parse --abbrev-ref HEAD
 +git rev-parse HEAD
 +Get-Content lib/core/config/release_channel.dart
 +git status --short
 +
-+# 2. Run static analyzer (read-only)
++# 2. Run Flutter static analyzer and measure baseline duration (read-only)
 +$analyzeTiming = Measure-Command {
 +    flutter analyze
 +}
 +Write-Output ("ANALYZE_EXIT_CODE=" + $LASTEXITCODE)
 +Write-Output ("ANALYZE_DURATION_SECONDS=" + [math]::Round($analyzeTiming.TotalSeconds, 2))
 +
-+# 3. Run core sync, media, sales, inventory, and release-channel baseline tests (read-only)
-+$testTiming = Measure-Command {
++# 3. Run core sync, media, sales, inventory, SQLCipher, and release-channel tests (read-only)
++$coreTiming = Measure-Command {
 +    flutter test `
 +        test/release_channel_test.dart `
 +        test/sqlite_system_sync_test.dart `
@@ -277,8 +287,12 @@ index 0000000..e32503a
 +        test/secret_recovery_test.dart
 +}
 +Write-Output ("CORE_TEST_EXIT_CODE=" + $LASTEXITCODE)
-+Write-Output ("CORE_TEST_DURATION_SECONDS=" + [math]::Round($testTiming.TotalSeconds, 2))
++Write-Output ("CORE_TEST_DURATION_SECONDS=" + [math]::Round($coreTiming.TotalSeconds, 2))
 +
-+# 4. Optional full test suite baseline (read-only)
-+# flutter test
++# 4. Run full POS test suite (35 files) and record total baseline duration (read-only)
++$fullTiming = Measure-Command {
++    flutter test
++}
++Write-Output ("FULL_TEST_EXIT_CODE=" + $LASTEXITCODE)
++Write-Output ("FULL_TEST_DURATION_SECONDS=" + [math]::Round($fullTiming.TotalSeconds, 2))
 +```
