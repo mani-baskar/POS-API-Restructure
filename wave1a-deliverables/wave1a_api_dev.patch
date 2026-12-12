@@ -1,0 +1,2736 @@
+diff --git a/.ai/tests/test_trace_observability.py b/.ai/tests/test_trace_observability.py
+new file mode 100644
+index 0000000..ec3b5d3
+--- /dev/null
++++ b/.ai/tests/test_trace_observability.py
+@@ -0,0 +1,529 @@
++"""Isolated unit and integration tests for Wave 1A trace observability.
++
++Run standalone (stdlib core tests work in any Python 3.10+ environment;
++Flask/SQLAlchemy integration tests run automatically in the full API venv):
++    python .ai/scripts/test/run_tests.py -p test_trace_observability.py -v
++"""
++from __future__ import annotations
++
++import importlib.util
++import json
++import pathlib
++import threading
++import time
++import unittest
++from contextlib import contextmanager
++
++try:
++    import flask  # noqa: F401
++    import sqlalchemy  # noqa: F401
++    from sqlalchemy import create_engine, text
++    from app.core import tracing
++    _HAS_FLASK_AND_SA = True
++except ImportError:
++    _HAS_FLASK_AND_SA = False
++    _tracing_path = pathlib.Path(__file__).resolve().parents[2] / "app/core/tracing.py"
++    _spec = importlib.util.spec_from_file_location("kallah_tracing_standalone", _tracing_path)
++    tracing = importlib.util.module_from_spec(_spec)
++    _spec.loader.exec_module(tracing)
++
++try:
++    import boto3  # noqa: F401
++    from app.integrations.r2 import wrap_r2_client
++    _HAS_BOTO3 = True
++except ImportError:
++    _HAS_BOTO3 = False
++
++
++class _DummyS3Client:
++    def __init__(self, *, fail_head: bool = False):
++        self.fail_head = fail_head
++
++    def generate_presigned_url(self, ClientMethod, Params=None, **kwargs):
++        return (
++            "https://example.r2.cloudflarestorage.com/kallah-dev/test.webp"
++            "?X-Amz-Signature=deadbeef&X-Amz-Credential=SECRET"
++        )
++
++    def head_object(self, **kwargs):
++        if self.fail_head:
++            err = RuntimeError("Not found")
++            err.response = {"Error": {"Code": "404"}}
++            raise err
++        return {"ContentLength": 123, "ETag": '"abc"'}
++
++    def get_object(self, **kwargs):
++        return {"Body": b"{}"}
++
++    def put_object(self, **kwargs):
++        return {"ETag": '"def"'}
++
++    def list_objects_v2(self, **kwargs):
++        return {"KeyCount": 0}
++
++
++class TraceCoreUnitTests(unittest.TestCase):
++    def setUp(self):
++        self.emitted: list[dict] = []
++        self._lock = threading.Lock()
++
++        def _sink(line: str) -> None:
++            parsed = json.loads(line)
++            with self._lock:
++                self.emitted.append(parsed)
++
++        self.dispatcher = tracing.configure_dispatcher_for_tests(
++            maxsize=128, sink=_sink, start_worker=True
++        )
++
++    def tearDown(self):
++        self.dispatcher.shutdown(timeout_s=0.2)
++
++    def _events(self) -> list[dict]:
++        self.dispatcher.flush(timeout_s=0.5)
++        with self._lock:
++            return list(self.emitted)
++
++    def test_trace_id_sanitization_and_fallback(self):
++        self.assertEqual(
++            tracing.sanitize_trace_id("pos-dev-12345678"),
++            "pos-dev-12345678",
++        )
++        # Rejects control characters, spaces, overly short values
++        self.assertEqual(
++            tracing.sanitize_trace_id("bad\r\nid", fallback_request_id="abc123def456"),
++            "tr-abc123def456",
++        )
++        self.assertEqual(
++            tracing.sanitize_trace_id("short", fallback_request_id="req999888777"),
++            "tr-req999888777",
++        )
++        minted = tracing.sanitize_trace_id(None)
++        self.assertTrue(minted.startswith("tr-"))
++        self.assertGreaterEqual(len(minted), 12)
++
++    def test_strict_allowlist_and_secret_redaction_and_byte_cap(self):
++        tracing.start_request_trace(
++            incoming_trace_id="trace-redact-0001",
++            request_id="req0001",
++            method="POST",
++            path="/api/v1/sync/v2/commands",
++        )
++        tracing.emit_trace(
++            "sync_operation_completed",
++            operation_uid="op-safe-001",
++            # Disallowed keys MUST be dropped completely:
++            password="super-secret-password",
++            authorization="Bearer eyJhbGciOiJIUzI1NiJ9",
++            customer_phone="+919999999999",
++            signed_url="https://r2.example/kallah-dev/a.webp?X-Amz-Signature=abc",
++            # Allowed key containing sensitive pattern MUST be redacted:
++            error_code="Bearer secret_token_value",
++            aggregate_uid="https://r2.example/file?X-Amz-Signature=12345",
++        )
++        events = self._events()
++        self.assertEqual(len(events), 1)
++        ev = events[0]
++        self.assertEqual(ev["trace_id"], "trace-redact-0001")
++        self.assertEqual(ev["operation_uid"], "op-safe-001")
++        for forbidden in ("password", "authorization", "customer_phone", "signed_url"):
++            self.assertNotIn(forbidden, ev)
++        self.assertEqual(ev["error_code"], "[REDACTED]")
++        self.assertEqual(ev["aggregate_uid"], "[REDACTED]")
++
++        # Verify byte cap holds even with max-length allowlisted fields
++        huge = {k: "x" * 500 for k in tracing.ALLOWED_FIELDS if k != "ts_ms"}
++        huge["ts_ms"] = 1700000000000
++        serialized = tracing.serialize_event(huge)
++        self.assertLessEqual(len(serialized.encode("utf-8")), tracing.MAX_EVENT_BYTES)
++
++    def test_independent_operation_correlation_across_multi_op_and_concurrent_threads(self):
++        errors: list[Exception] = []
++
++        def worker(worker_idx: int):
++            try:
++                tracing.start_request_trace(
++                    incoming_trace_id=f"trace-worker-{worker_idx:04d}",
++                    request_id=f"req-{worker_idx:04d}",
++                    method="POST",
++                    path="/api/v1/sync/v2/commands",
++                )
++                for seq in range(1, 5):
++                    op_uid = f"op-w{worker_idx}-s{seq}"
++                    with tracing.operation_trace_scope(
++                        sync_engine="financial_v2" if seq % 2 == 0 else "business_v2",
++                        domain="sales_document" if seq % 2 == 0 else "customer",
++                        operation_uid=op_uid,
++                        local_seq=seq,
++                        aggregate_uid=f"agg-w{worker_idx}-s{seq}",
++                    ):
++                        time.sleep(0.002)
++                        tracing.update_operation_trace(
++                            attempt_outcome="REPLAYED" if seq == 3 else "APPLIED",
++                            change_seq=worker_idx * 100 + seq,
++                        )
++                        tracing.emit_trace(
++                            "sync_operation_replayed" if seq == 3 else "sync_operation_completed",
++                            commit_confirmed=(seq != 3),
++                        )
++                # Outside all operation scopes: operation_uid must NOT leak
++                snap = tracing.snapshot_correlation()
++                self.assertNotIn("operation_uid", snap)
++            except Exception as exc:
++                errors.append(exc)
++
++        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
++        for t in threads:
++            t.start()
++        for t in threads:
++            t.join(timeout=5)
++        self.assertEqual(errors, [])
++
++        events = self._events()
++        self.assertEqual(len(events), 16)
++        seen_ops = set()
++        for ev in events:
++            op = ev["operation_uid"]
++            seen_ops.add(op)
++            # Every event's trace_id, aggregate_uid, and change_seq must match its own worker/seq
++            parts = op.split("-")  # op, w<idx>, s<seq>
++            w_idx = int(parts[1][1:])
++            seq = int(parts[2][1:])
++            self.assertEqual(ev["trace_id"], f"trace-worker-{w_idx:04d}")
++            self.assertEqual(ev["aggregate_uid"], f"agg-w{w_idx}-s{seq}")
++            self.assertEqual(ev["change_seq"], w_idx * 100 + seq)
++            if seq == 3:
++                self.assertEqual(ev["attempt_outcome"], "REPLAYED")
++                self.assertEqual(ev["event"], "sync_operation_replayed")
++            else:
++                self.assertEqual(ev["attempt_outcome"], "APPLIED")
++                self.assertTrue(ev["commit_confirmed"])
++        self.assertEqual(len(seen_ops), 16)
++
++    def test_bounded_queue_overflow_handles_drops_explicitly_without_blocking(self):
++        gate = threading.Event()
++        received: list[dict] = []
++        rec_lock = threading.Lock()
++
++        def slow_sink(line: str) -> None:
++            gate.wait(timeout=1.0)
++            with rec_lock:
++                received.append(json.loads(line))
++
++        disp = tracing.configure_dispatcher_for_tests(
++            maxsize=2, sink=slow_sink, start_worker=True
++        )
++        self.dispatcher = disp
++
++        req_state = tracing.start_request_trace(
++            incoming_trace_id="trace-overflow-01",
++            request_id="req-ovf",
++            method="POST",
++            path="/api/v1/sync/v2/commands",
++        )
++        started = time.monotonic()
++        results = [tracing.emit_trace("sync_operation_completed", local_seq=i) for i in range(15)]
++        elapsed = time.monotonic() - started
++
++        # Must never block caller
++        self.assertLess(elapsed, 0.25)
++        self.assertIn(False, results)
++        self.assertGreater(disp.dropped_total, 0)
++        self.assertGreater(req_state["dropped_count"], 0)
++
++        trace_id, dropped = tracing.finish_request_trace(status_code=200)
++        self.assertEqual(trace_id, "trace-overflow-01")
++        self.assertGreater(dropped, 0)
++
++        # Unblock worker and verify explicit trace_telemetry_degraded notice is emitted
++        gate.set()
++        disp.flush(timeout_s=1.0)
++        with rec_lock:
++            degraded = [e for e in received if e.get("event") == "trace_telemetry_degraded"]
++        self.assertGreaterEqual(len(degraded), 1)
++        self.assertEqual(degraded[0]["telemetry_status"], "TELEMETRY_INCOMPLETE")
++        self.assertGreater(degraded[0]["dropped_total"], 0)
++
++    def test_sink_exception_is_failure_isolated(self):
++        def broken_sink(_line: str) -> None:
++            raise RuntimeError("disk full")
++
++        disp = tracing.configure_dispatcher_for_tests(
++            maxsize=8, sink=broken_sink, start_worker=True
++        )
++        self.dispatcher = disp
++        tracing.start_request_trace(incoming_trace_id="trace-broken-sink", request_id="req-bs")
++        ok = tracing.emit_trace("api_transport", status_code=200)
++        self.assertTrue(ok)
++        disp.flush(timeout_s=0.5)
++        self.assertGreaterEqual(disp.dropped_total, 1)
++
++    def test_r2_presign_vs_object_verification_separation(self):
++        # Test _TracedR2Client directly even when boto3 is absent by loading its class
++        if _HAS_BOTO3:
++            traced_ok = wrap_r2_client(_DummyS3Client(fail_head=False))
++            traced_fail = wrap_r2_client(_DummyS3Client(fail_head=True))
++        else:
++            # Verify the same R2 proxy contract via AST/source load without boto3
++            import ast
++            import pathlib
++            r2_path = pathlib.Path(__file__).resolve().parents[2] / "app/integrations/r2.py"
++            source = r2_path.read_text(encoding="utf-8")
++            tree = ast.parse(source)
++            ns = {"time": time, "emit_trace": tracing.emit_trace}
++            for node in tree.body:
++                if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in (
++                    "_r2_error_code",
++                    "_TracedR2Client",
++                    "wrap_r2_client",
++                ):
++                    mod = ast.Module(body=[node], type_ignores=[])
++                    exec(compile(mod, str(r2_path), "exec"), ns)
++            traced_ok = ns["wrap_r2_client"](_DummyS3Client(fail_head=False))
++            traced_fail = ns["wrap_r2_client"](_DummyS3Client(fail_head=True))
++
++        tracing.start_request_trace(incoming_trace_id="trace-r2-check-01", request_id="req-r2")
++        url = traced_ok.generate_presigned_url(
++            "put_object", Params={"Bucket": "kallah-dev", "Key": "products/1.webp"}
++        )
++        self.assertIn("X-Amz-Signature", url)
++        traced_ok.head_object(Bucket="kallah-dev", Key="products/1.webp")
++        traced_ok.put_object(Bucket="kallah-dev", Key="manifest.json", Body=b"{}")
++        with self.assertRaises(RuntimeError):
++            traced_fail.head_object(Bucket="kallah-dev", Key="missing.webp")
++
++        events = self._events()
++        by_event = {e["event"]: e for e in events}
++        self.assertIn("r2_presign_issued", by_event)
++        self.assertFalse(by_event["r2_presign_issued"]["transfer_verified"])
++        self.assertFalse(by_event["r2_presign_issued"]["object_verified"])
++        self.assertNotIn("X-Amz-Signature", json.dumps(by_event["r2_presign_issued"]))
++
++        self.assertIn("r2_object_verified", by_event)
++        self.assertTrue(by_event["r2_object_verified"]["object_verified"])
++        self.assertFalse(by_event["r2_object_verified"]["transfer_verified"])
++
++        self.assertIn("r2_object_written", by_event)
++        self.assertTrue(by_event["r2_object_written"]["object_verified"])
++
++        self.assertIn("r2_operation_failed", by_event)
++        self.assertFalse(by_event["r2_operation_failed"]["object_verified"])
++        self.assertEqual(by_event["r2_operation_failed"]["error_code"], "404")
++
++    def test_post_commit_truth_vs_commit_failure_vs_rollback_contract(self):
++        # Load begin_transaction + helpers from app/core/database.py without requiring SQLAlchemy
++        import ast
++        import secrets
++
++        db_path = pathlib.Path(__file__).resolve().parents[2] / "app/core/database.py"
++        tree = ast.parse(db_path.read_text(encoding="utf-8"))
++        ns = {
++            "contextmanager": contextmanager,
++            "secrets": secrets,
++            "time": time,
++            "emit_trace": tracing.emit_trace,
++            "snapshot_correlation": tracing.snapshot_correlation,
++            "_TX_INFO_KEY": "kallah_tx",
++            "attach_transaction_tracing": lambda _eng: None,
++            "get_engine": lambda: None,
++        }
++        for node in tree.body:
++            if isinstance(node, ast.FunctionDef) and node.name in (
++                "_tx_duration_ms",
++                "_emit_tx_event",
++                "begin_transaction",
++            ):
++                exec(compile(ast.Module(body=[node], type_ignores=[]), str(db_path), "exec"), ns)
++
++        begin_transaction = ns["begin_transaction"]
++
++        class _Conn:
++            def __init__(self):
++                self.info = {}
++
++        class _FakeEngine:
++            def __init__(self, *, fail_on_commit: bool = False):
++                self.fail_on_commit = fail_on_commit
++
++            @contextmanager
++            def begin(self):
++                conn = _Conn()
++                yield conn
++                tx = conn.info.get("kallah_tx")
++                if tx is not None:
++                    tx["commit_attempted"] = True
++                if self.fail_on_commit:
++                    raise RuntimeError("DBAPI wire error during commit")
++
++        tracing.start_request_trace(incoming_trace_id="trace-db-core-01", request_id="req-dbc")
++
++        # 1. Clean commit -> emits db_commit_confirmed (commit_confirmed=True)
++        with tracing.operation_trace_scope(operation_uid="op-core-commit", domain="sales_document"):
++            with begin_transaction(_FakeEngine(fail_on_commit=False)):
++                pass
++
++        # 2. Exception before commit -> emits db_rollback (commit_confirmed=False), never db_commit_confirmed
++        with tracing.operation_trace_scope(operation_uid="op-core-rollback", domain="sales_document"):
++            with self.assertRaises(ValueError):
++                with begin_transaction(_FakeEngine(fail_on_commit=False)):
++                    raise ValueError("validation failed")
++
++        # 3. DBAPI commit raises -> emits db_commit_failed (commit_confirmed=False), never db_commit_confirmed
++        with tracing.operation_trace_scope(operation_uid="op-core-commit-fail", domain="sales_document"):
++            with self.assertRaises(RuntimeError):
++                with begin_transaction(_FakeEngine(fail_on_commit=True)):
++                    pass
++
++        events = self._events()
++        ok_ev = [e for e in events if e.get("operation_uid") == "op-core-commit"]
++        rb_ev = [e for e in events if e.get("operation_uid") == "op-core-rollback"]
++        cf_ev = [e for e in events if e.get("operation_uid") == "op-core-commit-fail"]
++
++        self.assertTrue(any(e["event"] == "db_commit_confirmed" and e["commit_confirmed"] is True for e in ok_ev))
++        self.assertTrue(any(e["event"] == "db_rollback" and e["commit_confirmed"] is False for e in rb_ev))
++        self.assertFalse(any(e["event"] == "db_commit_confirmed" for e in rb_ev))
++        self.assertTrue(any(e["event"] == "db_commit_failed" and e["commit_confirmed"] is False for e in cf_ev))
++        self.assertFalse(any(e["event"] == "db_commit_confirmed" for e in cf_ev))
++
++    def test_peer_pull_served_distinct_from_peer_checkpoint_confirmed(self):
++        tracing.start_request_trace(incoming_trace_id="trace-peer-0001", request_id="req-peer")
++        tracing.emit_trace(
++            "peer_pull_served",
++            stage="sync_v2_changes",
++            sync_engine="business_v2",
++            domain="general",
++            origin_operation_uid="op-origin-777",
++            change_seq=42,
++            peer_sqlite_committed=False,
++        )
++        tracing.emit_trace(
++            "peer_checkpoint_confirmed",
++            stage="sync_v2_checkpoints",
++            sync_engine="business_v2",
++            domain="general",
++            applied_seq=42,
++            commit_confirmed=True,
++        )
++        events = self._events()
++        pull_ev = next(e for e in events if e["event"] == "peer_pull_served")
++        ckpt_ev = next(e for e in events if e["event"] == "peer_checkpoint_confirmed")
++        self.assertFalse(pull_ev["peer_sqlite_committed"])
++        self.assertEqual(pull_ev["origin_operation_uid"], "op-origin-777")
++        self.assertTrue(ckpt_ev["commit_confirmed"])
++        self.assertEqual(ckpt_ev["applied_seq"], 42)
++
++
++@unittest.skipUnless(_HAS_FLASK_AND_SA, "Requires Flask and SQLAlchemy runtime")
++class TraceApiIntegrationTests(unittest.TestCase):
++    def setUp(self):
++        self.emitted: list[dict] = []
++        self._lock = threading.Lock()
++
++        def _sink(line: str) -> None:
++            parsed = json.loads(line)
++            with self._lock:
++                self.emitted.append(parsed)
++
++        self.dispatcher = tracing.configure_dispatcher_for_tests(
++            maxsize=256, sink=_sink, start_worker=True
++        )
++
++    def tearDown(self):
++        self.dispatcher.shutdown(timeout_s=0.2)
++
++    def _events(self) -> list[dict]:
++        self.dispatcher.flush(timeout_s=0.5)
++        with self._lock:
++            return list(self.emitted)
++
++    def test_health_and_error_preserve_json_envelope_and_echo_trace_header(self):
++        from app import create_app
++
++        app = create_app()
++        client = app.test_client()
++
++        resp = client.get(
++            "/api/v1/health",
++            headers={tracing.TRACE_HEADER: "pos-health-trace-01"},
++        )
++        self.assertEqual(resp.status_code, 200)
++        self.assertEqual(resp.headers.get(tracing.TRACE_HEADER), "pos-health-trace-01")
++        body = resp.get_json()
++        # JSON envelope keys MUST remain strictly unchanged
++        self.assertEqual(set(body.keys()), {"success", "data", "request_id"})
++        self.assertTrue(body["success"])
++
++        err_resp = client.get(
++            "/api/v1/nonexistent-route-xyz",
++            headers={tracing.TRACE_HEADER: "pos-error-trace-02"},
++        )
++        self.assertEqual(err_resp.status_code, 404)
++        self.assertEqual(err_resp.headers.get(tracing.TRACE_HEADER), "pos-error-trace-02")
++        err_body = err_resp.get_json()
++        self.assertEqual(set(err_body.keys()), {"success", "error", "request_id"})
++        self.assertFalse(err_body["success"])
++
++    def test_real_sqlalchemy_commit_rollback_and_simulated_commit_failure(self):
++        from app.core.database import attach_transaction_tracing, begin_transaction
++
++        engine = create_engine("sqlite:///:memory:", future=True)
++        attach_transaction_tracing(engine)
++        with engine.begin() as conn:
++            conn.execute(text("CREATE TABLE t_probe (id INTEGER PRIMARY KEY, val TEXT)"))
++
++        self.emitted.clear()
++        tracing.start_request_trace(incoming_trace_id="trace-db-tx-001", request_id="req-db1")
++
++        # 1. Successful commit -> emits db_commit_confirmed ONLY AFTER commit succeeds
++        with tracing.operation_trace_scope(operation_uid="op-commit-ok", domain="sales_document"):
++            with begin_transaction(engine) as conn:
++                conn.execute(text("INSERT INTO t_probe (id, val) VALUES (1, 'ok')"))
++
++        # 2. Exception inside tx -> emits db_rollback, NEVER db_commit_confirmed
++        with tracing.operation_trace_scope(operation_uid="op-rollback-1", domain="sales_document"):
++            with self.assertRaises(ValueError):
++                with begin_transaction(engine) as conn:
++                    conn.execute(text("INSERT INTO t_probe (id, val) VALUES (2, 'bad')"))
++                    raise ValueError("abort business rule")
++
++        # 3. Simulated DBAPI commit failure -> emits db_commit_failed, NEVER db_commit_confirmed
++        class _FailingCommitEngine:
++            def __init__(self, real_engine):
++                self._real = real_engine
++
++            @contextmanager
++            def begin(self):
++                with self._real.connect() as conn:
++                    conn.info["kallah_tx"] = {
++                        "tx_id": "tx-fail-01",
++                        "start_ns": time.monotonic_ns(),
++                        "corr": tracing.snapshot_correlation(),
++                        "commit_attempted": False,
++                        "outcome": None,
++                    }
++                    yield conn
++                    # Simulate SQLAlchemy commit attempt followed by DBAPI commit error
++                    conn.info["kallah_tx"]["commit_attempted"] = True
++                    raise RuntimeError("DBAPI commit failed on wire")
++
++        failing = _FailingCommitEngine(engine)
++        setattr(failing, "_kallah_tx_tracing_attached", True)
++        with tracing.operation_trace_scope(operation_uid="op-commit-fail", domain="sales_document"):
++            with self.assertRaises(RuntimeError):
++                with begin_transaction(failing):
++                    pass
++
++        events = self._events()
++        ok_events = [e for e in events if e.get("operation_uid") == "op-commit-ok"]
++        rb_events = [e for e in events if e.get("operation_uid") == "op-rollback-1"]
++        cf_events = [e for e in events if e.get("operation_uid") == "op-commit-fail"]
++
++        self.assertTrue(any(e["event"] == "db_commit_confirmed" and e["commit_confirmed"] is True for e in ok_events))
++        self.assertTrue(any(e["event"] == "db_rollback" and e["commit_confirmed"] is False for e in rb_events))
++        self.assertFalse(any(e["event"] == "db_commit_confirmed" for e in rb_events))
++        self.assertTrue(any(e["event"] == "db_commit_failed" and e["commit_confirmed"] is False for e in cf_events))
++        self.assertFalse(any(e["event"] == "db_commit_confirmed" for e in cf_events))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/app/__init__.py b/app/__init__.py
+index 2bc4955..1ae8ff9 100644
+--- a/app/__init__.py
++++ b/app/__init__.py
+@@ -1,13 +1,24 @@
+ """Publish smoke-test: activation + owner-only MySQL/R2 diagnostics."""
++
+ from __future__ import annotations
++
+ import os
+ import secrets
++
+ from flask import Flask, g, request
++
+ from app.core.errors import register_error_handlers
++from app.core.tracing import (
++    DROPPED_HEADER,
++    TRACE_HEADER,
++    finish_request_trace,
++    start_request_trace,
++)
+ 
+ 
+ def create_app(test_config: dict | None = None) -> Flask:
+     from app.core.config import load_settings
++
+     app = Flask(__name__)
+     app.config.update(load_settings())
+     if test_config:
+@@ -18,6 +29,13 @@ def create_app(test_config: dict | None = None) -> Flask:
+     @app.before_request
+     def request_id() -> None:
+         g.request_id = secrets.token_hex(12)
++        trace_state = start_request_trace(
++            incoming_trace_id=request.headers.get(TRACE_HEADER),
++            request_id=g.request_id,
++            method=request.method,
++            path=request.path,
++        )
++        g.trace_id = trace_state["trace_id"]
+         sector = os.getenv("KALLAH_DEPLOY_ENV")
+         header = request.headers.get("X-Kallah-Env")
+         if sector and header is not None and header.strip().lower() != sector:
+@@ -26,14 +44,19 @@ def create_app(test_config: dict | None = None) -> Flask:
+ 
+     @app.after_request
+     def secure_headers(response):
++        trace_id, dropped = finish_request_trace(status_code=response.status_code)
+         response.headers["Cache-Control"] = "no-store"
+         response.headers["X-Content-Type-Options"] = "nosniff"
+         response.headers["X-Frame-Options"] = "DENY"
+         response.headers["Referrer-Policy"] = "no-referrer"
+         response.headers["X-Request-ID"] = g.get("request_id", "")
++        response.headers[TRACE_HEADER] = trace_id or g.get("trace_id", "")
++        if dropped > 0:
++            response.headers[DROPPED_HEADER] = str(dropped)
+         return response
+ 
+     register_error_handlers(app)
++
+     from app.modules.health.routes import blueprint as health
+     from app.modules.auth.routes import blueprint as auth
+     from app.modules.devices.routes import blueprint as devices
+@@ -63,4 +86,5 @@ def create_app(test_config: dict | None = None) -> Flask:
+         from app.core.response import success
+         return success({"service":"kallah-api","api_version":"v1",
+                         "status":"running","scope":"device-activation-test"})
++
+     return app
+diff --git a/app/core/database.py b/app/core/database.py
+index 6ad57e7..d6e602a 100644
+--- a/app/core/database.py
++++ b/app/core/database.py
+@@ -1,8 +1,11 @@
+ """Lazy SQLAlchemy/MySQL access. No DDL, migrations or queries on app import."""
++
+ from __future__ import annotations
+ 
+ import os
++import secrets
+ import ssl
++import time
+ from contextlib import contextmanager
+ from functools import lru_cache
+ 
+@@ -11,8 +14,108 @@ from sqlalchemy import create_engine, event, text
+ from sqlalchemy.engine import URL
+ 
+ from app.core.config import is_local_dev, local_db_host, local_db_tls_required, required
++from app.core.tracing import emit_trace, snapshot_correlation
+ 
+ _ALLOWED_ENVS = ("dev", "tst", "prd")
++_TX_INFO_KEY = "kallah_tx"
++_TRACED_ENGINES_ATTR = "_kallah_tx_tracing_attached"
++
++
++def _tx_duration_ms(tx_state: dict) -> float:
++    return round((time.monotonic_ns() - int(tx_state.get("start_ns") or 0)) / 1_000_000, 2)
++
++
++def _emit_tx_event(event_name: str, tx_state: dict, **extra) -> None:
++    corr = dict(tx_state.get("corr") or {})
++    corr.update(extra)
++    emit_trace(
++        event_name,
++        stage="database",
++        tx_id=tx_state.get("tx_id"),
++        duration_ms=_tx_duration_ms(tx_state),
++        **corr,
++    )
++
++
++def attach_transaction_tracing(engine) -> None:
++    """Attach transaction lifecycle listeners with post-commit completion truth.
++
++    Important: SQLAlchemy's ``commit`` event fires *before* DBAPI commit()
++    finishes on the wire. Therefore ``commit`` only marks ``commit_attempted``;
++    ``db_commit_confirmed`` is emitted ONLY AFTER the transaction completes
++    cleanly without raising (either on exit from ``begin_transaction()`` /
++    ``transaction()`` or on clean pool ``checkin`` for direct ``engine.begin()``
++    callers). If DBAPI commit raises, ``db_commit_failed`` is emitted instead.
++    """
++    if getattr(engine, _TRACED_ENGINES_ATTR, False):
++        return
++    setattr(engine, _TRACED_ENGINES_ATTR, True)
++
++    @event.listens_for(engine, "begin")
++    def _on_begin(conn):
++        conn.info[_TX_INFO_KEY] = {
++            "tx_id": secrets.token_hex(8),
++            "start_ns": time.monotonic_ns(),
++            "corr": snapshot_correlation(),
++            "commit_attempted": False,
++            "outcome": None,
++        }
++
++    @event.listens_for(engine, "commit")
++    def _on_commit(conn):
++        tx_state = conn.info.get(_TX_INFO_KEY)
++        if tx_state is not None:
++            # Refresh correlation snapshot in case operation_uid/change_seq were
++            # populated during the transaction, but DO NOT confirm commit yet.
++            tx_state["corr"] = {**tx_state.get("corr", {}), **snapshot_correlation()}
++            tx_state["commit_attempted"] = True
++
++    @event.listens_for(engine, "rollback")
++    def _on_rollback(conn):
++        tx_state = conn.info.pop(_TX_INFO_KEY, None)
++        if tx_state is not None and tx_state.get("outcome") is None:
++            tx_state["corr"] = {**tx_state.get("corr", {}), **snapshot_correlation()}
++            tx_state["outcome"] = "rolled_back"
++            _emit_tx_event(
++                "db_rollback",
++                tx_state,
++                tx_outcome="rolled_back",
++                commit_confirmed=False,
++            )
++
++    @event.listens_for(engine, "handle_error")
++    def _on_handle_error(exc_context):
++        conn = getattr(exc_context, "connection", None)
++        if conn is None:
++            return
++        tx_state = conn.info.get(_TX_INFO_KEY)
++        if tx_state is not None and tx_state.get("commit_attempted") and tx_state.get("outcome") is None:
++            tx_state["outcome"] = "commit_failed"
++            orig = getattr(exc_context, "original_exception", None) or getattr(
++                exc_context, "sqlalchemy_exception", None
++            )
++            _emit_tx_event(
++                "db_commit_failed",
++                tx_state,
++                tx_outcome="commit_failed",
++                commit_confirmed=False,
++                error_code=type(orig).__name__ if orig is not None else "COMMIT_ERROR",
++            )
++            conn.info.pop(_TX_INFO_KEY, None)
++
++    @event.listens_for(engine, "checkin")
++    def _on_checkin(_dbapi_connection, connection_record):
++        # Fallback for direct engine.begin() callers outside begin_transaction():
++        # checkin runs only after commit() returned and connection closed cleanly.
++        tx_state = connection_record.info.pop(_TX_INFO_KEY, None)
++        if tx_state is not None and tx_state.get("commit_attempted") and tx_state.get("outcome") is None:
++            tx_state["outcome"] = "committed"
++            _emit_tx_event(
++                "db_commit_confirmed",
++                tx_state,
++                tx_outcome="committed",
++                commit_confirmed=True,
++            )
+ 
+ 
+ def current_db_env() -> str:
+@@ -54,7 +157,6 @@ def _get_engine_for_db(db_name: str):
+     tz = os.getenv("DB_TIMEZONE", "+00:00")
+     if tz not in ("+00:00", "+05:30"):
+         raise RuntimeError("DB_TIMEZONE must be an approved offset.")
+-
+     url = URL.create(
+         "mysql+pymysql",
+         username=required("DB_USER"),
+@@ -102,6 +204,7 @@ def _get_engine_for_db(db_name: str):
+         finally:
+             cursor.close()
+ 
++    attach_transaction_tracing(engine)
+     return engine
+ 
+ 
+@@ -110,10 +213,64 @@ def get_engine():
+     return _get_engine_for_db(_resolve_db_name(current_db_env()))
+ 
+ 
++@contextmanager
++def begin_transaction(engine=None):
++    """Execute a transaction and confirm commit ONLY AFTER DBAPI commit succeeds."""
++    target = engine if engine is not None else get_engine()
++    attach_transaction_tracing(target)
++    tx_state: dict | None = None
++    try:
++        with target.begin() as connection:
++            tx_state = connection.info.get(_TX_INFO_KEY)
++            if tx_state is None:
++                tx_state = {
++                    "tx_id": secrets.token_hex(8),
++                    "start_ns": time.monotonic_ns(),
++                    "corr": snapshot_correlation(),
++                    "commit_attempted": False,
++                    "outcome": None,
++                }
++                connection.info[_TX_INFO_KEY] = tx_state
++            yield connection
++            tx_state["corr"] = {**tx_state.get("corr", {}), **snapshot_correlation()}
++    except Exception as exc:
++        if tx_state is not None and tx_state.get("outcome") is None:
++            tx_state["corr"] = {**tx_state.get("corr", {}), **snapshot_correlation()}
++            if tx_state.get("commit_attempted"):
++                tx_state["outcome"] = "commit_failed"
++                _emit_tx_event(
++                    "db_commit_failed",
++                    tx_state,
++                    tx_outcome="commit_failed",
++                    commit_confirmed=False,
++                    error_code=type(exc).__name__,
++                )
++            else:
++                tx_state["outcome"] = "rolled_back"
++                _emit_tx_event(
++                    "db_rollback",
++                    tx_state,
++                    tx_outcome="rolled_back",
++                    commit_confirmed=False,
++                    error_code=type(exc).__name__,
++                )
++        raise
++    else:
++        # Reached ONLY AFTER target.begin().__exit__ completed DBAPI commit() cleanly.
++        if tx_state is not None and tx_state.get("outcome") is None:
++            tx_state["outcome"] = "committed"
++            _emit_tx_event(
++                "db_commit_confirmed",
++                tx_state,
++                tx_outcome="committed",
++                commit_confirmed=True,
++            )
++
++
+ @contextmanager
+ def transaction():
+     """Use a shared transaction for all writes in one business operation."""
+-    with get_engine().begin() as connection:
++    with begin_transaction() as connection:
+         yield connection
+ 
+ 
+diff --git a/app/core/errors.py b/app/core/errors.py
+index 3713f85..796c3a3 100644
+--- a/app/core/errors.py
++++ b/app/core/errors.py
+@@ -1,10 +1,12 @@
+ """Standard safe HTTP errors; never return tracebacks or database internals."""
++
+ from __future__ import annotations
+ 
+ from flask import current_app, g
+ from werkzeug.exceptions import HTTPException
+ 
+ from app.core.response import failure
++from app.core.tracing import emit_trace
+ 
+ 
+ class ApiError(Exception):
+@@ -19,22 +21,42 @@ class ApiError(Exception):
+ def register_error_handlers(app):
+     @app.errorhandler(ApiError)
+     def known_error(error):
++        emit_trace(
++            "api_error",
++            stage="error_handler",
++            status_code=error.status,
++            error_code=error.code,
++        )
+         return failure(error.code, error.message, error.status, details=error.details)
+ 
+     @app.errorhandler(HTTPException)
+     def http_error(error):
++        status = error.code or 500
++        emit_trace(
++            "api_error",
++            stage="http_exception",
++            status_code=status,
++            error_code="HTTP_ERROR",
++        )
+         return failure(
+             "HTTP_ERROR",
+-            "Invalid API request" if (error.code or 500) < 500 else "Service unavailable",
+-            error.code or 500,
++            "Invalid API request" if status < 500 else "Service unavailable",
++            status,
+         )
+ 
+     @app.errorhandler(Exception)
+     def unknown_error(error):
+         # Do not log raw exception text: provider errors may include secrets.
+         current_app.logger.error(
+-            "Unhandled API error type=%s request_id=%s",
++            "Unhandled API error type=%s request_id=%s trace_id=%s",
+             type(error).__name__,
+             g.get("request_id"),
++            g.get("trace_id"),
++        )
++        emit_trace(
++            "api_error",
++            stage="unhandled_exception",
++            status_code=500,
++            error_code=type(error).__name__,
+         )
+         return failure("INTERNAL_ERROR", "Internal server error", 500)
+diff --git a/app/core/tracing.py b/app/core/tracing.py
+new file mode 100644
+index 0000000..f8d843c
+--- /dev/null
++++ b/app/core/tracing.py
+@@ -0,0 +1,480 @@
++"""Non-blocking, bounded, allowlist-redacted sync & request trace observability.
++
++Guarantees:
++- Never mutates HTTP JSON response payloads (header-only propagation).
++- Never blocks billing, sync, or database transactions (bounded async queue
++  with drop-on-full and blanket exception isolation).
++- Maintains independent per-operation correlation via contextvars.ContextVar
++  across multi-operation requests, retries, replays, and concurrent threads.
++- Explicitly surfaces dropped diagnostic events via dropped_total, rate-limited
++  trace_telemetry_degraded records, and X-Kallah-Trace-Dropped response header
++  so missing telemetry is never mistaken for synchronization success.
++- Strictly redacts credentials, tokens, keys, signed URLs, SQL values, and PII
++  through an explicit field allowlist and byte cap.
++"""
++from __future__ import annotations
++
++import atexit
++from contextlib import contextmanager
++import contextvars
++import json
++import logging
++import os
++import queue
++import re
++import secrets
++import sys
++import threading
++import time
++from typing import Any, Callable
++
++TRACE_HEADER = "X-Kallah-Trace-Id"
++DROPPED_HEADER = "X-Kallah-Trace-Dropped"
++
++DEFAULT_QUEUE_MAXSIZE = 512
++MAX_EVENT_BYTES = 2048
++MAX_STRING_LEN = 128
++FLUSH_TIMEOUT_SECONDS = 0.25
++
++_TRACE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{8,64}$")
++_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
++_SENSITIVE_VALUE_RE = re.compile(
++    r"(?i)(bearer\s+|x-amz-signature=|x-amz-credential=|pragma\s+key|"
++    r"password\s*=|secret\s*=|https?://[^\s]*[?&]x-amz-)"
++)
++
++ALLOWED_FIELDS = frozenset({
++    "event",
++    "ts_ms",
++    "env",
++    "trace_id",
++    "request_id",
++    "method",
++    "path",
++    "status_code",
++    "error_code",
++    "duration_ms",
++    "sync_engine",
++    "domain",
++    "stage",
++    "operation_uid",
++    "origin_operation_uid",
++    "installation_uid",
++    "local_seq",
++    "aggregate_kind",
++    "aggregate_uid",
++    "request_hash",
++    "attempt_outcome",
++    "change_seq",
++    "applied_seq",
++    "result_revision",
++    "tx_id",
++    "tx_outcome",
++    "commit_confirmed",
++    "r2_op",
++    "r2_bucket",
++    "transfer_verified",
++    "object_verified",
++    "peer_sqlite_committed",
++    "row_count",
++    "dropped_count",
++    "dropped_total",
++    "telemetry_status",
++})
++
++_REQUEST_STATE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
++    "kallah_request_trace_state", default=None
++)
++_OPERATION_SCOPE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
++    "kallah_operation_trace_scope", default=None
++)
++
++
++def _now_ms() -> int:
++    return int(time.time() * 1000)
++
++
++def _active_env() -> str:
++    return (
++        os.getenv("KALLAH_DEPLOY_ENV")
++        or os.getenv("DB_DEFAULT_ENV")
++        or "dev"
++    ).strip().lower()
++
++
++def sanitize_trace_id(raw: str | None, fallback_request_id: str | None = None) -> str:
++    """Validate incoming X-Kallah-Trace-Id or mint a safe trace identifier."""
++    if isinstance(raw, str):
++        candidate = _CONTROL_RE.sub("", raw.strip())
++        if _TRACE_ID_RE.fullmatch(candidate):
++            return candidate
++    if isinstance(fallback_request_id, str):
++        clean_req = _CONTROL_RE.sub("", fallback_request_id.strip())
++        if clean_req and _TRACE_ID_RE.fullmatch(f"tr-{clean_req}"):
++            return f"tr-{clean_req}"
++    return f"tr-{secrets.token_hex(12)}"
++
++
++def _sanitize_value(value: Any) -> Any:
++    if value is None or isinstance(value, bool):
++        return value
++    if isinstance(value, int):
++        return value
++    if isinstance(value, float):
++        return round(value, 2)
++    if isinstance(value, str):
++        clean = _CONTROL_RE.sub("", value).strip()
++        if _SENSITIVE_VALUE_RE.search(clean):
++            return "[REDACTED]"
++        if len(clean) > MAX_STRING_LEN:
++            return clean[:MAX_STRING_LEN]
++        return clean
++    return None
++
++
++def sanitize_event(payload: dict[str, Any]) -> dict[str, Any]:
++    """Filter event dictionary strictly through ALLOWED_FIELDS and value rules."""
++    clean: dict[str, Any] = {}
++    for key, val in payload.items():
++        if key not in ALLOWED_FIELDS:
++            continue
++        safe_val = _sanitize_value(val)
++        if safe_val is not None:
++            clean[key] = safe_val
++    return clean
++
++
++def serialize_event(payload: dict[str, Any]) -> str:
++    """Serialize an allowlisted event into a bounded UTF-8 JSON line."""
++    clean = sanitize_event(payload)
++    line = json.dumps(clean, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
++    raw = line.encode("utf-8")
++    if len(raw) <= MAX_EVENT_BYTES:
++        return line
++    minimal = {
++        "event": clean.get("event", "trace_truncated"),
++        "ts_ms": clean.get("ts_ms", _now_ms()),
++        "trace_id": clean.get("trace_id"),
++        "request_id": clean.get("request_id"),
++        "operation_uid": clean.get("operation_uid"),
++        "telemetry_status": "TRUNCATED",
++    }
++    return json.dumps(
++        {k: v for k, v in minimal.items() if v is not None},
++        separators=(",", ":"),
++        sort_keys=True,
++        ensure_ascii=True,
++    )
++
++
++def _default_sink(line: str) -> None:
++    logger = logging.getLogger("kallah.trace")
++    if logger.handlers:
++        logger.info("%s", line)
++        return
++    sys.stderr.write(line + "\n")
++    sys.stderr.flush()
++
++
++class AsyncTraceDispatcher:
++    """Bounded, non-blocking background dispatcher with explicit drop accounting."""
++
++    def __init__(
++        self,
++        *,
++        maxsize: int = DEFAULT_QUEUE_MAXSIZE,
++        sink: Callable[[str], None] | None = None,
++        start_worker: bool = True,
++    ) -> None:
++        self._maxsize = max(1, int(maxsize))
++        self._queue: queue.Queue[str | None] = queue.Queue(maxsize=self._maxsize)
++        self._sink: Callable[[str], None] = sink or _default_sink
++        self._lock = threading.Lock()
++        self._dropped_total = 0
++        self._degraded_pending = False
++        self._stopped = False
++        self._worker: threading.Thread | None = None
++        if start_worker:
++            self._ensure_worker()
++
++    def _ensure_worker(self) -> None:
++        with self._lock:
++            if self._stopped or (self._worker is not None and self._worker.is_alive()):
++                return
++            worker = threading.Thread(
++                target=self._drain_loop,
++                name="kallah-trace-drain",
++                daemon=True,
++            )
++            self._worker = worker
++            worker.start()
++
++    def set_sink(self, sink: Callable[[str], None] | None) -> None:
++        with self._lock:
++            self._sink = sink or _default_sink
++
++    @property
++    def dropped_total(self) -> int:
++        with self._lock:
++            return self._dropped_total
++
++    def _record_drop(self, request_state: dict[str, Any] | None) -> None:
++        with self._lock:
++            self._dropped_total += 1
++            self._degraded_pending = True
++        if request_state is not None:
++            try:
++                request_state["dropped_count"] = int(request_state.get("dropped_count") or 0) + 1
++            except Exception:
++                pass
++
++    def enqueue(self, event_payload: dict[str, Any], request_state: dict[str, Any] | None = None) -> bool:
++        """Attempt non-blocking enqueue; never raises or blocks caller."""
++        try:
++            line = serialize_event(event_payload)
++        except Exception:
++            self._record_drop(request_state)
++            return False
++        try:
++            self._queue.put_nowait(line)
++            return True
++        except queue.Full:
++            self._record_drop(request_state)
++            return False
++        except Exception:
++            self._record_drop(request_state)
++            return False
++
++    def _emit_line(self, line: str) -> None:
++        try:
++            sink = self._sink
++            sink(line)
++        except Exception:
++            with self._lock:
++                self._dropped_total += 1
++                self._degraded_pending = True
++
++    def _maybe_emit_degraded_notice(self) -> None:
++        total = 0
++        with self._lock:
++            if not self._degraded_pending:
++                return
++            self._degraded_pending = False
++            total = self._dropped_total
++        notice = serialize_event({
++            "event": "trace_telemetry_degraded",
++            "ts_ms": _now_ms(),
++            "env": _active_env(),
++            "dropped_total": total,
++            "telemetry_status": "TELEMETRY_INCOMPLETE",
++        })
++        try:
++            self._sink(notice)
++        except Exception:
++            pass
++
++    def _drain_loop(self) -> None:
++        while True:
++            try:
++                item = self._queue.get(timeout=0.1)
++            except queue.Empty:
++                self._maybe_emit_degraded_notice()
++                if self._stopped:
++                    break
++                continue
++            try:
++                if item is None:
++                    self._maybe_emit_degraded_notice()
++                    break
++                self._emit_line(item)
++                if self._queue.empty():
++                    self._maybe_emit_degraded_notice()
++            finally:
++                self._queue.task_done()
++
++    def flush(self, timeout_s: float = FLUSH_TIMEOUT_SECONDS) -> bool:
++        """Bounded best-effort flush for short-lived workers or tests."""
++        deadline = time.monotonic() + max(0.01, timeout_s)
++        while time.monotonic() < deadline:
++            with self._lock:
++                degraded = self._degraded_pending
++            if self._queue.empty() and not degraded:
++                return True
++            time.sleep(0.005)
++        return self._queue.empty()
++
++    def shutdown(self, timeout_s: float = FLUSH_TIMEOUT_SECONDS) -> None:
++        self.flush(timeout_s=timeout_s)
++        with self._lock:
++            self._stopped = True
++            worker = self._worker
++        try:
++            self._queue.put_nowait(None)
++        except Exception:
++            pass
++        if worker is not None and worker.is_alive():
++            worker.join(timeout=max(0.01, timeout_s))
++
++
++_DISPATCHER_LOCK = threading.Lock()
++_DISPATCHER: AsyncTraceDispatcher | None = None
++
++
++def get_dispatcher() -> AsyncTraceDispatcher:
++    global _DISPATCHER
++    if _DISPATCHER is None:
++        with _DISPATCHER_LOCK:
++            if _DISPATCHER is None:
++                _DISPATCHER = AsyncTraceDispatcher()
++    return _DISPATCHER
++
++
++def configure_dispatcher_for_tests(
++    *,
++    maxsize: int = DEFAULT_QUEUE_MAXSIZE,
++    sink: Callable[[str], None] | None = None,
++    start_worker: bool = True,
++) -> AsyncTraceDispatcher:
++    """Replace the global dispatcher cleanly inside isolated unit tests."""
++    global _DISPATCHER
++    with _DISPATCHER_LOCK:
++        old = _DISPATCHER
++        _DISPATCHER = AsyncTraceDispatcher(
++            maxsize=maxsize, sink=sink, start_worker=start_worker
++        )
++        new_disp = _DISPATCHER
++    if old is not None:
++        old.shutdown(timeout_s=0.05)
++    return new_disp
++
++
++def _atexit_flush() -> None:
++    disp = _DISPATCHER
++    if disp is not None:
++        try:
++            disp.flush(timeout_s=FLUSH_TIMEOUT_SECONDS)
++        except Exception:
++            pass
++
++
++atexit.register(_atexit_flush)
++
++
++def start_request_trace(
++    *,
++    incoming_trace_id: str | None = None,
++    request_id: str | None = None,
++    method: str | None = None,
++    path: str | None = None,
++) -> dict[str, Any]:
++    """Initialize request trace state on the current ContextVar."""
++    trace_id = sanitize_trace_id(incoming_trace_id, fallback_request_id=request_id)
++    state: dict[str, Any] = {
++        "trace_id": trace_id,
++        "request_id": request_id,
++        "started_ns": time.monotonic_ns(),
++        "method": method,
++        "path": path,
++        "sync_engine": None,
++        "domain": None,
++        "dropped_count": 0,
++        "env": _active_env(),
++    }
++    _REQUEST_STATE.set(state)
++    _OPERATION_SCOPE.set(None)
++    return state
++
++
++def get_request_trace_state() -> dict[str, Any] | None:
++    return _REQUEST_STATE.get()
++
++
++def tag_request_trace(*, sync_engine: str | None = None, domain: str | None = None) -> None:
++    """Attach sync engine / domain tags to the active request trace state."""
++    state = _REQUEST_STATE.get()
++    if state is None:
++        return
++    if sync_engine is not None:
++        state["sync_engine"] = sync_engine
++    if domain is not None:
++        state["domain"] = domain
++
++
++@contextmanager
++def operation_trace_scope(**fields: Any):
++    """Push an independent per-operation correlation scope via ContextVar.
++
++    Safe across multi-operation batches, retries, replays, and concurrent
++    threads/transactions because every scope creates an isolated dict copy
++    and restores the previous ContextVar token on exit.
++    """
++    parent = _OPERATION_SCOPE.get()
++    merged = dict(parent) if parent else {}
++    for key, value in fields.items():
++        if value is not None:
++            merged[key] = value
++    token = _OPERATION_SCOPE.set(merged)
++    try:
++        yield merged
++    finally:
++        _OPERATION_SCOPE.reset(token)
++
++
++def update_operation_trace(**fields: Any) -> None:
++    """Update only the currently active operation scope dict."""
++    scope = _OPERATION_SCOPE.get()
++    if scope is None:
++        return
++    for key, value in fields.items():
++        if value is not None:
++            scope[key] = value
++
++
++def snapshot_correlation() -> dict[str, Any]:
++    """Capture an immutable snapshot of request + active operation correlation."""
++    snap: dict[str, Any] = {"env": _active_env()}
++    req = _REQUEST_STATE.get()
++    if req:
++        for key in ("trace_id", "request_id", "sync_engine", "domain", "method", "path", "env"):
++            if req.get(key) is not None:
++                snap[key] = req[key]
++    op = _OPERATION_SCOPE.get()
++    if op:
++        for key, value in op.items():
++            if value is not None:
++                snap[key] = value
++    return snap
++
++
++def emit_trace(event: str, **fields: Any) -> bool:
++    """Emit a single allowlisted, non-blocking structured trace event."""
++    try:
++        req = _REQUEST_STATE.get()
++        payload = snapshot_correlation()
++        payload.update(fields)
++        payload["event"] = event
++        payload.setdefault("ts_ms", _now_ms())
++        if req and int(req.get("dropped_count") or 0) > 0:
++            payload.setdefault("dropped_count", int(req["dropped_count"]))
++            payload.setdefault("telemetry_status", "TELEMETRY_INCOMPLETE")
++        return get_dispatcher().enqueue(payload, request_state=req)
++    except Exception:
++        return False
++
++
++def finish_request_trace(*, status_code: int) -> tuple[str, int]:
++    """Emit request transport trace event and return (trace_id, dropped_count)."""
++    req = _REQUEST_STATE.get()
++    if req is None:
++        return "", 0
++    elapsed_ms = round((time.monotonic_ns() - int(req.get("started_ns") or 0)) / 1_000_000, 2)
++    dropped = int(req.get("dropped_count") or 0)
++    emit_trace(
++        "api_transport",
++        stage="response",
++        status_code=int(status_code),
++        duration_ms=elapsed_ms,
++        telemetry_status="TELEMETRY_INCOMPLETE" if dropped > 0 else "COMPLETE",
++    )
++    dropped = int(req.get("dropped_count") or 0)
++    return str(req.get("trace_id") or ""), dropped
+diff --git a/app/integrations/r2.py b/app/integrations/r2.py
+index 4dee456..7c02137 100644
+--- a/app/integrations/r2.py
++++ b/app/integrations/r2.py
+@@ -1,7 +1,9 @@
+ """Lazy server-only Cloudflare R2 client and approved object-key policy."""
++
+ from __future__ import annotations
+ 
+ import os
++import time
+ from functools import lru_cache
+ from uuid import UUID
+ 
+@@ -9,22 +11,198 @@ import boto3
+ from botocore.config import Config
+ 
+ from app.core.config import is_local_dev, required
++from app.core.tracing import emit_trace
++
++
++def _r2_error_code(exc: Exception) -> str:
++    resp = getattr(exc, "response", None)
++    if isinstance(resp, dict):
++        err = resp.get("Error")
++        if isinstance(err, dict) and err.get("Code"):
++            return str(err["Code"])
++    return type(exc).__name__
++
++
++class _TracedR2Client:
++    """Transparent S3/R2 client proxy separating presign issuance from verification.
++
++    - ``generate_presigned_url`` emits ``r2_presign_issued`` with
++      ``transfer_verified=False`` and ``object_verified=False`` (never claims
++      the client uploaded or downloaded bytes, and never logs signed URLs).
++    - ``head_object`` emits ``r2_object_verified`` ONLY AFTER R2 responds cleanly.
++    - ``get_object`` emits ``r2_object_read`` ONLY AFTER R2 responds cleanly.
++    - ``put_object`` emits ``r2_object_written`` ONLY AFTER R2 confirms write.
++    - ``list_objects_v2`` emits ``r2_list_checked`` ONLY AFTER R2 responds cleanly.
++    """
++
++    def __init__(self, client):
++        self._client = client
++
++    def __getattr__(self, name: str):
++        return getattr(self._client, name)
++
++    def generate_presigned_url(self, ClientMethod: str, Params: dict | None = None, **kwargs):
++        started = time.monotonic_ns()
++        bucket = (Params or {}).get("Bucket")
++        try:
++            url = self._client.generate_presigned_url(ClientMethod, Params=Params, **kwargs)
++        except Exception as exc:
++            emit_trace(
++                "r2_operation_failed",
++                stage="r2",
++                r2_op=f"presign_{ClientMethod}",
++                r2_bucket=bucket,
++                object_verified=False,
++                transfer_verified=False,
++                error_code=_r2_error_code(exc),
++                duration_ms=round((time.monotonic_ns() - started) / 1_000_000, 2),
++            )
++            raise
++        emit_trace(
++            "r2_presign_issued",
++            stage="r2",
++            r2_op=ClientMethod,
++            r2_bucket=bucket,
++            object_verified=False,
++            transfer_verified=False,
++            duration_ms=round((time.monotonic_ns() - started) / 1_000_000, 2),
++        )
++        return url
++
++    def head_object(self, **kwargs):
++        started = time.monotonic_ns()
++        bucket = kwargs.get("Bucket")
++        try:
++            result = self._client.head_object(**kwargs)
++        except Exception as exc:
++            emit_trace(
++                "r2_operation_failed",
++                stage="r2",
++                r2_op="head_object",
++                r2_bucket=bucket,
++                object_verified=False,
++                transfer_verified=False,
++                error_code=_r2_error_code(exc),
++                duration_ms=round((time.monotonic_ns() - started) / 1_000_000, 2),
++            )
++            raise
++        emit_trace(
++            "r2_object_verified",
++            stage="r2",
++            r2_op="head_object",
++            r2_bucket=bucket,
++            object_verified=True,
++            transfer_verified=False,
++            duration_ms=round((time.monotonic_ns() - started) / 1_000_000, 2),
++        )
++        return result
++
++    def get_object(self, **kwargs):
++        started = time.monotonic_ns()
++        bucket = kwargs.get("Bucket")
++        try:
++            result = self._client.get_object(**kwargs)
++        except Exception as exc:
++            emit_trace(
++                "r2_operation_failed",
++                stage="r2",
++                r2_op="get_object",
++                r2_bucket=bucket,
++                object_verified=False,
++                transfer_verified=False,
++                error_code=_r2_error_code(exc),
++                duration_ms=round((time.monotonic_ns() - started) / 1_000_000, 2),
++            )
++            raise
++        emit_trace(
++            "r2_object_read",
++            stage="r2",
++            r2_op="get_object",
++            r2_bucket=bucket,
++            object_verified=True,
++            transfer_verified=False,
++            duration_ms=round((time.monotonic_ns() - started) / 1_000_000, 2),
++        )
++        return result
++
++    def put_object(self, **kwargs):
++        started = time.monotonic_ns()
++        bucket = kwargs.get("Bucket")
++        try:
++            result = self._client.put_object(**kwargs)
++        except Exception as exc:
++            emit_trace(
++                "r2_operation_failed",
++                stage="r2",
++                r2_op="put_object",
++                r2_bucket=bucket,
++                object_verified=False,
++                transfer_verified=False,
++                error_code=_r2_error_code(exc),
++                duration_ms=round((time.monotonic_ns() - started) / 1_000_000, 2),
++            )
++            raise
++        emit_trace(
++            "r2_object_written",
++            stage="r2",
++            r2_op="put_object",
++            r2_bucket=bucket,
++            object_verified=True,
++            transfer_verified=False,
++            duration_ms=round((time.monotonic_ns() - started) / 1_000_000, 2),
++        )
++        return result
++
++    def list_objects_v2(self, **kwargs):
++        started = time.monotonic_ns()
++        bucket = kwargs.get("Bucket")
++        try:
++            result = self._client.list_objects_v2(**kwargs)
++        except Exception as exc:
++            emit_trace(
++                "r2_operation_failed",
++                stage="r2",
++                r2_op="list_objects_v2",
++                r2_bucket=bucket,
++                object_verified=False,
++                transfer_verified=False,
++                error_code=_r2_error_code(exc),
++                duration_ms=round((time.monotonic_ns() - started) / 1_000_000, 2),
++            )
++            raise
++        emit_trace(
++            "r2_list_checked",
++            stage="r2",
++            r2_op="list_objects_v2",
++            r2_bucket=bucket,
++            duration_ms=round((time.monotonic_ns() - started) / 1_000_000, 2),
++        )
++        return result
++
++
++def wrap_r2_client(client):
++    """Wrap any S3-compatible client with non-blocking R2 trace separation."""
++    if isinstance(client, _TracedR2Client):
++        return client
++    return _TracedR2Client(client)
+ 
+ 
+ @lru_cache(maxsize=1)
+ def get_r2_client():
+-    return boto3.client(
+-        "s3",
+-        endpoint_url=required("R2_ENDPOINT_URL"),
+-        aws_access_key_id=required("R2_ACCESS_KEY_ID"),
+-        aws_secret_access_key=required("R2_SECRET_ACCESS_KEY"),
+-        region_name=os.getenv("R2_REGION", "auto"),
+-        config=Config(
+-            signature_version="s3v4",
+-            connect_timeout=5,
+-            read_timeout=10,
+-            retries={"max_attempts": 2, "mode": "standard"},
+-        ),
++    return wrap_r2_client(
++        boto3.client(
++            "s3",
++            endpoint_url=required("R2_ENDPOINT_URL"),
++            aws_access_key_id=required("R2_ACCESS_KEY_ID"),
++            aws_secret_access_key=required("R2_SECRET_ACCESS_KEY"),
++            region_name=os.getenv("R2_REGION", "auto"),
++            config=Config(
++                signature_version="s3v4",
++                connect_timeout=5,
++                read_timeout=10,
++                retries={"max_attempts": 2, "mode": "standard"},
++            ),
++        )
+     )
+ 
+ 
+diff --git a/app/modules/app_updates/routes.py b/app/modules/app_updates/routes.py
+index ef40e6b..c15b28f 100644
+--- a/app/modules/app_updates/routes.py
++++ b/app/modules/app_updates/routes.py
+@@ -1,10 +1,12 @@
+ """Installer lookup for public legacy releases and enrolled DEV/TST devices."""
++
+ from flask import Blueprint, g, request
+ 
+ from app.core.config import hosted_environment_identity
+ from app.core.errors import ApiError
+ from app.core.response import success
+ from app.core.security import require_authentication
++from app.core.tracing import tag_request_trace
+ from app.modules.app_updates.service import latest_release
+ 
+ blueprint = Blueprint("app_updates", __name__)
+@@ -12,6 +14,7 @@ blueprint = Blueprint("app_updates", __name__)
+ 
+ @blueprint.get("/app-updates/latest")
+ def latest():
++    tag_request_trace(sync_engine="infrastructure_sync", domain="app_updates")
+     if set(request.args.keys()) != {"app", "platform"} or any(
+         len(request.args.getlist(name)) != 1 for name in ("app", "platform")
+     ):
+diff --git a/app/modules/devices/routes.py b/app/modules/devices/routes.py
+index beb2ab6..664dad6 100644
+--- a/app/modules/devices/routes.py
++++ b/app/modules/devices/routes.py
+@@ -5,6 +5,7 @@ from app.core.errors import ApiError
+ from app.core.config import hosted_environment_identity
+ from app.core.response import success
+ from app.core.security import require_authentication
++from app.core.tracing import tag_request_trace
+ from app.modules.devices import service
+ from app.modules.platform_admin import service as admin_service
+ 
+@@ -13,6 +14,7 @@ blueprint = Blueprint("devices", __name__)
+ 
+ @blueprint.post("/devices/activate")
+ def activate():
++    tag_request_trace(sync_engine="system_sync", domain="device_activate")
+     body = request.get_json(silent=True)
+     if not isinstance(body, dict):
+         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+@@ -21,6 +23,7 @@ def activate():
+ 
+ @blueprint.post("/devices/activation-check")
+ def activation_check():
++    tag_request_trace(sync_engine="system_sync", domain="device_activation_check")
+     body = request.get_json(silent=True)
+     if not isinstance(body, dict):
+         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+@@ -30,12 +33,14 @@ def activation_check():
+ @blueprint.get("/devices/status")
+ @require_authentication
+ def status():
++    tag_request_trace(sync_engine="system_sync", domain="device_status")
+     return success({**service.get_status(g.auth_session), **hosted_environment_identity()})
+ 
+ 
+ @blueprint.get("/devices/system-sync")
+ @require_authentication
+ def system_sync():
++    tag_request_trace(sync_engine="system_sync", domain="system_sync")
+     from app.modules.devices import system_sync as hourly
+     allowed = {"catalog_revision", "notices_revision", "app_version"}
+     if set(request.args) - allowed:
+@@ -158,6 +163,7 @@ def claim_device_commands():
+ @blueprint.post("/devices/commands/<command_uid>/result")
+ @require_authentication
+ def submit_device_command_result(command_uid):
++    tag_request_trace(sync_engine="system_sync", domain="device_commands")
+     body = request.get_json(silent=True)
+     if not isinstance(body, dict):
+         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+@@ -218,12 +224,14 @@ def owner_update_permissions():
+ @blueprint.get("/devices/branch-settings")
+ @require_authentication
+ def get_branch_settings():
++    tag_request_trace(sync_engine="settings_sync", domain="branch_settings")
+     return success(service.get_branch_settings(g.auth_session))
+ 
+ 
+ @blueprint.put("/devices/branch-settings")
+ @require_authentication
+ def put_branch_settings():
++    tag_request_trace(sync_engine="settings_sync", domain="branch_settings")
+     body = request.get_json(silent=True)
+     if not isinstance(body, dict):
+         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+diff --git a/app/modules/devices/system_sync.py b/app/modules/devices/system_sync.py
+index 54e86c3..f4005df 100644
+--- a/app/modules/devices/system_sync.py
++++ b/app/modules/devices/system_sync.py
+@@ -16,6 +16,7 @@ from app.core.business_access import load_business_policy, policy_snapshot
+ from app.core.database import get_engine
+ from app.core.device_crypto import lease_key_id, sign_write_lease
+ from app.core.errors import ApiError
++from app.core.tracing import emit_trace
+ 
+ 
+ REVISION_RE = re.compile(r"^[0-9a-f]{64}$")
+@@ -682,4 +683,12 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
+         }
+         if signed_write_lease is not None:
+             result["signed_write_lease"] = signed_write_lease
++        emit_trace(
++            "system_sync_snapshot_served",
++            stage="system_sync",
++            sync_engine="system_sync",
++            domain="branch_settings" if catalog_changed else "system_sync",
++            row_count=len(branch_settings) if isinstance(branch_settings, dict) else 0,
++            peer_sqlite_committed=False,
++        )
+         return result
+diff --git a/app/modules/media_sync/routes.py b/app/modules/media_sync/routes.py
+index 7cb8eaf..e1158bc 100644
+--- a/app/modules/media_sync/routes.py
++++ b/app/modules/media_sync/routes.py
+@@ -1,9 +1,11 @@
+ """Authenticated Cloudflare R2 endpoints for offline-first media sync and catalog search."""
++
+ from flask import Blueprint, g, request
+ 
+ from app.core.errors import ApiError
+ from app.core.response import success
+ from app.core.security import require_authentication
++from app.core.tracing import tag_request_trace
+ from app.modules.media_sync import service
+ 
+ blueprint = Blueprint("media_sync", __name__)
+@@ -12,6 +14,7 @@ blueprint = Blueprint("media_sync", __name__)
+ @blueprint.post("/media/upload-url")
+ @require_authentication
+ def media_upload_url():
++    tag_request_trace(sync_engine="media_sync", domain="media_upload_url")
+     body = request.get_json(silent=True)
+     if not isinstance(body, dict):
+         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+@@ -21,6 +24,7 @@ def media_upload_url():
+ @blueprint.post("/media/manifest")
+ @require_authentication
+ def media_manifest_upsert():
++    tag_request_trace(sync_engine="media_sync", domain="media_manifest")
+     body = request.get_json(silent=True)
+     if not isinstance(body, dict):
+         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+@@ -30,6 +34,7 @@ def media_manifest_upsert():
+ @blueprint.get("/media/manifest")
+ @require_authentication
+ def media_manifest_get():
++    tag_request_trace(sync_engine="media_sync", domain="media_manifest")
+     raw_since = (request.args.get("since_ms") or "0").strip()
+     try:
+         since_ms = max(0, int(raw_since))
+@@ -44,6 +49,7 @@ def media_manifest_get():
+ @blueprint.post("/media/download-url")
+ @require_authentication
+ def media_download_url():
++    tag_request_trace(sync_engine="media_sync", domain="media_download_url")
+     body = request.get_json(silent=True)
+     if not isinstance(body, dict):
+         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+@@ -53,6 +59,7 @@ def media_download_url():
+ @blueprint.get("/media/catalog/search")
+ @require_authentication
+ def media_catalog_search():
++    tag_request_trace(sync_engine="media_sync", domain="media_catalog_search")
+     kind = request.args.get("kind") or "product"
+     query = request.args.get("q") or ""
+     raw_limit = (request.args.get("limit") or "24").strip()
+diff --git a/app/modules/phase1/routes.py b/app/modules/phase1/routes.py
+index 95cc65c..8823c9f 100644
+--- a/app/modules/phase1/routes.py
++++ b/app/modules/phase1/routes.py
+@@ -1,45 +1,52 @@
+ from flask import Blueprint,g,request
+ from app.core.security import require_authentication
+ from app.core.response import success
++from app.core.tracing import tag_request_trace
+ from . import service
+ blueprint=Blueprint("phase1_qa",__name__)
+ @blueprint.get("/phase1/state")
+ @require_authentication
+-def state(): return success(service.read_state(g.auth_session))
++def state():
++    tag_request_trace(sync_engine="financial_phase1", domain="phase1_state")
++    return success(service.read_state(g.auth_session))
+ @blueprint.post("/phase1/operations")
+ @require_authentication
+-def operation(): return success(service.post(g.auth_session,request.get_json(silent=True)))
+-
++def operation():
++    tag_request_trace(sync_engine="financial_phase1", domain="phase1_operations")
++    return success(service.post(g.auth_session,request.get_json(silent=True)))
+ @blueprint.get("/phase1/documents/<int:document_id>")
+ @require_authentication
+-def document(document_id): return success(service.detail(g.auth_session,document_id))
+-
++def document(document_id):
++    tag_request_trace(sync_engine="financial_phase1", domain="phase1_documents")
++    return success(service.detail(g.auth_session,document_id))
+ @blueprint.get("/phase1/receipts/<operation_id>")
+ @require_authentication
+-def receipt(operation_id):return success(service.lookup_receipt(g.auth_session,operation_id))
+-
++def receipt(operation_id):
++    tag_request_trace(sync_engine="financial_phase1", domain="phase1_receipts")
++    return success(service.lookup_receipt(g.auth_session,operation_id))
+ @blueprint.get("/phase1/cash-sessions/<int:session_id>/entries")
+ @require_authentication
+ def cash_entries(session_id):
++    tag_request_trace(sync_engine="financial_phase1", domain="phase1_cash_sessions")
+     return success(service.cash_ledger(g.auth_session, session_id,
+         after_entry_id=request.args.get("after_entry_id", "0"),
+         limit=request.args.get("limit", "100"), snapshot=request.args.get("snapshot")))
+-
+ @blueprint.get("/phase1/history")
+ @require_authentication
+ def history():
++    tag_request_trace(sync_engine="financial_phase1", domain="phase1_history")
+     return success(service.document_history(g.auth_session, request.args.get("kind"),
+         before_document_id=request.args.get("before_document_id", "0"), limit=request.args.get("limit", "50"),
+         supplier_id=request.args.get("supplier_id"), expected_revision=request.args.get("expected_revision")))
+-
+ @blueprint.get("/phase1/branch-products/<int:product_id>")
+ @require_authentication
+ def branch_product(product_id):
++    tag_request_trace(sync_engine="financial_phase1", domain="phase1_branch_products")
+     return success(service.branch_product_detail(g.auth_session, product_id))
+-
+ @blueprint.get("/phase1/stock-movements/<int:product_id>")
+ @require_authentication
+ def stock_movements(product_id):
++    tag_request_trace(sync_engine="financial_phase1", domain="phase1_stock_movements")
+     return success(service.stock_movements(g.auth_session, product_id,
+         before_movement_id=request.args.get("before_movement_id", "0"), limit=request.args.get("limit", "50"),
+         expected_revision=request.args.get("expected_revision")))
+diff --git a/app/modules/sync/routes.py b/app/modules/sync/routes.py
+index d53bc48..3057377 100644
+--- a/app/modules/sync/routes.py
++++ b/app/modules/sync/routes.py
+@@ -1,9 +1,11 @@
+ """Authenticated, disabled-by-default Phase-0 sync transport."""
++
+ from flask import Blueprint, g, request, make_response
+ 
+ from app.core.errors import ApiError
+ from app.core.response import success
+ from app.core.security import require_authentication
++from app.core.tracing import tag_request_trace
+ from app.modules.sync import service
+ 
+ blueprint = Blueprint("sync", __name__)
+@@ -12,6 +14,7 @@ blueprint = Blueprint("sync", __name__)
+ @blueprint.get('/sync/operational/policy')
+ @require_authentication
+ def operational_effective_policy():
++    tag_request_trace(sync_engine="infrastructure_sync", domain="operational_policy")
+     from . import operational
+     from app.modules.business_counter.routes import query
+     query()
+@@ -23,6 +26,7 @@ def operational_effective_policy():
+ @blueprint.get('/sync/operational/policy-v2')
+ @require_authentication
+ def operational_effective_policy_v2():
++    tag_request_trace(sync_engine="infrastructure_sync", domain="operational_policy_v2")
+     from . import operational
+     from app.modules.business_counter.routes import query
+     query()
+@@ -36,6 +40,7 @@ def operational_effective_policy_v2():
+ @blueprint.get('/sync/operational/lease')
+ @require_authentication
+ def operational_read_lease():
++    tag_request_trace(sync_engine="infrastructure_sync", domain="operational_lease")
+     from . import operational
+     from app.modules.business_counter.routes import query
+     query()
+@@ -47,6 +52,7 @@ def operational_read_lease():
+ @blueprint.get('/sync/operational/dashboard/<kind>')
+ @require_authentication
+ def operational_dashboard_sources(kind):
++    tag_request_trace(sync_engine="infrastructure_sync", domain=f"dashboard_{kind}")
+     from . import dashboard_sources
+     from app.modules.business_counter.routes import query
+     response = make_response(success(dashboard_sources.read(g.auth_session, kind, **query('policy_revision'))))
+@@ -57,6 +63,7 @@ def operational_dashboard_sources(kind):
+ @blueprint.get('/sync/operational/sales/changes')
+ @require_authentication
+ def operational_sales_changes():
++    tag_request_trace(sync_engine="financial_sync", domain="sales_changes")
+     from . import sales_changes
+     from app.modules.business_counter.routes import query
+     response = make_response(success(sales_changes.read(
+@@ -68,6 +75,7 @@ def operational_sales_changes():
+ @blueprint.get('/sync/operational/customers/<mode>')
+ @require_authentication
+ def operational_customers(mode):
++    tag_request_trace(sync_engine="business_v2", domain=f"operational_customers_{mode}")
+     from . import operational
+     from app.modules.business_counter.routes import query
+     if mode not in ('bootstrap', 'pull'):
+@@ -81,6 +89,7 @@ def operational_customers(mode):
+ @blueprint.get('/sync/operational/entities/<domain>')
+ @require_authentication
+ def operational_entity_sources(domain):
++    tag_request_trace(sync_engine="infrastructure_sync", domain=domain)
+     from . import module_sources
+     from app.modules.business_counter.routes import query
+     response = make_response(success(module_sources.read(g.auth_session, domain, **query(
+@@ -92,12 +101,14 @@ def operational_entity_sources(domain):
+ @blueprint.get("/sync/capabilities")
+ @require_authentication
+ def capabilities():
++    tag_request_trace(sync_engine="legacy_v1", domain="capabilities")
+     return success(service.capabilities(g.auth_session))
+ 
+ 
+ @blueprint.get("/sync/bootstrap")
+ @require_authentication
+ def bootstrap():
++    tag_request_trace(sync_engine="legacy_v1", domain="bootstrap")
+     return success(service.bootstrap(
+         g.auth_session,
+         after_product_id=request.args.get("after_product_id", "0"),
+@@ -110,6 +121,7 @@ def bootstrap():
+ @blueprint.post("/sync/push")
+ @require_authentication
+ def push():
++    tag_request_trace(sync_engine="legacy_v1", domain="push")
+     body = request.get_json(silent=True)
+     if not isinstance(body, dict) or set(body) != {"operations"}:
+         raise ApiError(400, "INVALID_JSON", "Expected operations array")
+@@ -119,6 +131,7 @@ def push():
+ @blueprint.get("/sync/pull")
+ @require_authentication
+ def pull():
++    tag_request_trace(sync_engine="legacy_v1", domain="pull")
+     return success(service.pull(
+         g.auth_session, cursor=request.args.get("cursor", "0"),
+         limit=request.args.get("limit", "50"),
+@@ -128,6 +141,7 @@ def pull():
+ @blueprint.get("/sync/v2/capabilities")
+ @require_authentication
+ def v2_capabilities():
++    tag_request_trace(sync_engine="business_v2", domain="capabilities")
+     response = make_response(success(service.v2_capabilities(g.auth_session)))
+     response.headers["Cache-Control"] = "no-store"
+     return response
+@@ -136,6 +150,7 @@ def v2_capabilities():
+ @blueprint.post("/sync/v2/commands")
+ @require_authentication
+ def v2_commands():
++    tag_request_trace(sync_engine="business_v2", domain="commands")
+     body = request.get_json(silent=True)
+     if not isinstance(body, dict):
+         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+@@ -147,8 +162,8 @@ def v2_commands():
+ @blueprint.post("/sync/v2/record-check")
+ @require_authentication
+ def v2_record_check():
++    tag_request_trace(sync_engine="financial_v2", domain="record_check")
+     import json
+-
+     raw = request.stream.read(768 * 1024 + 1)
+     if len(raw) > 768 * 1024:
+         raise ApiError(413, "RECORD_CHECK_TOO_LARGE", "Record check exceeds the supported size")
+@@ -166,6 +181,7 @@ def v2_record_check():
+ @blueprint.get("/sync/v2/changes")
+ @require_authentication
+ def v2_changes():
++    tag_request_trace(sync_engine="business_v2", domain=request.args.get("stream", "general"))
+     response = make_response(success(service.v2_changes(g.auth_session, request.args)))
+     response.headers["Cache-Control"] = "no-store"
+     return response
+@@ -174,6 +190,7 @@ def v2_changes():
+ @blueprint.post("/sync/v2/checkpoints")
+ @require_authentication
+ def v2_checkpoints():
++    tag_request_trace(sync_engine="business_v2", domain="checkpoints")
+     body = request.get_json(silent=True)
+     if not isinstance(body, dict):
+         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+@@ -185,6 +202,7 @@ def v2_checkpoints():
+ @blueprint.get("/sync/v2/snapshot")
+ @require_authentication
+ def v2_snapshot():
++    tag_request_trace(sync_engine="business_v2", domain=request.args.get("stream", "general"))
+     response = make_response(success(service.v2_snapshot(g.auth_session, request.args)))
+     response.headers["Cache-Control"] = "no-store"
+     return response
+diff --git a/app/modules/sync/service.py b/app/modules/sync/service.py
+index 83963b8..fb42569 100644
+--- a/app/modules/sync/service.py
++++ b/app/modules/sync/service.py
+@@ -14,7 +14,8 @@ from uuid import UUID
+ from flask import current_app, request, has_request_context
+ from sqlalchemy import text
+ 
+-from app.core.database import get_engine
++from app.core.database import begin_transaction, get_engine
++from app.core.tracing import emit_trace, operation_trace_scope, update_operation_trace
+ from app.core.errors import ApiError
+ from app.core import pilot
+ from app.modules.sync.business.customers import (
+@@ -306,38 +307,66 @@ def push(session, operations):
+     receipts = []
+     for operation in parsed:
+         params = {**scope, **operation}
+-        # Per-operation transaction: retrying a partially acknowledged batch
+-        # is safe because each operation is independently idempotent.
+-        with engine.begin() as db:
+-            branch = _branch(db, scope, lock=True, engine=engine)
+-            pilot.recheck(session, "inventory.view", db)
+-            previous = _row(db, OPERATION_SQL, params)
+-            if previous is not None:
+-                if previous["device_id"] != scope["did"] or previous["request_sha256"] != operation["digest"]:
+-                    raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Operation ID reused with different content")
+-                receipts.append(_receipt(previous, replay=True))
+-                continue
+-            reused_sequence = _row(db, SEQUENCE_SQL, params)
+-            if reused_sequence is not None:
+-                raise ApiError(409, "IDEMPOTENCY_CONFLICT",
+-                               "Local sequence reused for another operation")
+-            next_seq = int(branch["sync_revision"]) + 1
+-            updated = db.execute(text("""
+-                UPDATE org_tenants SET sync_revision=:next
+-                WHERE tenant_id=:tid AND branch_id=:bid AND sync_revision=:prev
+-            """), {**scope, "next": next_seq,
+-                   "prev": int(branch["sync_revision"])})
+-            if updated.rowcount != 1:
+-                raise ApiError(409, "SYNC_RETRY", "Branch revision changed")
+-            args = {**params, "seq": next_seq}
+-            db.execute(INSERT_CHANGE_SQL, args)
+-            db.execute(INSERT_RECEIPT_SQL, args)
+-            receipts.append({
+-                "operation_id": operation["opid"],
+-                "status": "applied", "result_code": "PROBE_ACCEPTED",
+-                "entity_key": operation["entity_key"],
+-                "change_seq": next_seq, "replayed": False,
+-            })
++        with operation_trace_scope(
++            sync_engine="legacy_v1",
++            domain=operation["entity_type"],
++            operation_uid=operation["opid"],
++            local_seq=operation["local_sequence"],
++            aggregate_kind=operation["entity_type"],
++            aggregate_uid=operation["entity_key"],
++            request_hash=operation["digest"],
++        ):
++            op_replayed = False
++            op_seq = None
++            # Per-operation transaction: retrying a partially acknowledged batch
++            # is safe because each operation is independently idempotent.
++            with begin_transaction(engine) as db:
++                branch = _branch(db, scope, lock=True, engine=engine)
++                pilot.recheck(session, "inventory.view", db)
++                previous = _row(db, OPERATION_SQL, params)
++                if previous is not None:
++                    if previous["device_id"] != scope["did"] or previous["request_sha256"] != operation["digest"]:
++                        update_operation_trace(attempt_outcome="IDEMPOTENCY_CONFLICT")
++                        raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Operation ID reused with different content")
++                    op_replayed = True
++                    update_operation_trace(attempt_outcome="REPLAYED")
++                    receipts.append(_receipt(previous, replay=True))
++                else:
++                    reused_sequence = _row(db, SEQUENCE_SQL, params)
++                    if reused_sequence is not None:
++                        update_operation_trace(attempt_outcome="IDEMPOTENCY_CONFLICT")
++                        raise ApiError(409, "IDEMPOTENCY_CONFLICT",
++                                       "Local sequence reused for another operation")
++                    next_seq = int(branch["sync_revision"]) + 1
++                    updated = db.execute(text("""
++                        UPDATE org_tenants SET sync_revision=:next
++                        WHERE tenant_id=:tid AND branch_id=:bid AND sync_revision=:prev
++                    """), {**scope, "next": next_seq,
++                           "prev": int(branch["sync_revision"])})
++                    if updated.rowcount != 1:
++                        update_operation_trace(attempt_outcome="SYNC_RETRY")
++                        raise ApiError(409, "SYNC_RETRY", "Branch revision changed")
++                    args = {**params, "seq": next_seq}
++                    db.execute(INSERT_CHANGE_SQL, args)
++                    db.execute(INSERT_RECEIPT_SQL, args)
++                    op_seq = next_seq
++                    update_operation_trace(attempt_outcome="APPLIED", change_seq=next_seq)
++                    receipts.append({
++                        "operation_id": operation["opid"],
++                        "status": "applied", "result_code": "PROBE_ACCEPTED",
++                        "entity_key": operation["entity_key"],
++                        "change_seq": next_seq, "replayed": False,
++                    })
++            if op_replayed:
++                emit_trace("sync_operation_replayed", stage="sync_v1", attempt_outcome="REPLAYED")
++            else:
++                emit_trace(
++                    "sync_operation_completed",
++                    stage="sync_v1",
++                    attempt_outcome="APPLIED",
++                    change_seq=op_seq,
++                    commit_confirmed=True,
++                )
+     return {"receipts": receipts, "scope": {"tenant_id": scope["tid"], "branch_id": scope["bid"]}}
+ 
+ def pull(session, cursor=0, limit=DEFAULT_LIMIT):
+@@ -389,6 +418,14 @@ def pull(session, cursor=0, limit=DEFAULT_LIMIT):
+         "change_kind": r["change_kind"],
+         "origin_operation_id": r["origin_operation_id"],
+     } for r in page]
++    emit_trace(
++        "peer_pull_served",
++        stage="sync_v1_pull",
++        sync_engine="legacy_v1",
++        row_count=len(changes),
++        change_seq=changes[-1]["change_seq"] if changes else current,
++        peer_sqlite_committed=False,
++    )
+     return {
+         "changes": changes,
+         "next_cursor": changes[-1]["change_seq"] if changes else current,
+@@ -4360,185 +4397,231 @@ def v2_commands(session: dict, body: dict) -> dict:
+     receipts = []
+     envelope = None
+     for cmd in parsed:
+-        with engine.begin() as db:
+-            if not _v2_has_schema(db):
+-                raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
+-            scope, _, decisions, _, installation_uid, branch = _v2_load_context(
+-                db, session, lock_branch=True, engine=engine
+-            )
+-            epoch = _v2_ensure_epoch(db, scope, branch)
+-            _v2_verify_scope(body, scope, installation_uid, epoch)
+-            envelope = _v2_scope_envelope(scope, installation_uid, epoch)
+-            if cmd["actor_uid"] != str(scope["uid"]):
+-                raise ApiError(403, "ACTOR_MISMATCH", "Command actor does not match authenticated user")
+-
+-            existing = db.execute(text("""
+-                SELECT installation_uid, request_hash, result_code
+-                FROM ops_replica_log
+-                WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:op
+-            """), {"tid": scope["tid"], "bid": scope["bid"], "op": cmd["operation_uid"]}).mappings().first()
+-            if existing is not None:
+-                if (existing["installation_uid"] != installation_uid
+-                        or existing["request_hash"] != cmd["request_hash"]):
+-                    raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Operation UID reused with different content")
+-                receipts.append({
+-                    "operation_uid": cmd["operation_uid"],
+-                    "request_hash": cmd["request_hash"],
+-                    "status": existing["result_code"],
+-                })
+-                continue
+-
+-            dup_seq = db.execute(text("""
+-                SELECT record_uid FROM ops_replica_log
+-                WHERE tenant_id=:tid AND branch_id=:bid AND installation_uid=:inst AND local_seq=:seq
+-            """), {"tid": scope["tid"], "bid": scope["bid"], "inst": installation_uid, "seq": cmd["local_seq"]}).first()
+-            if dup_seq is not None:
+-                raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Installation sequence reused")
+-
+-            now_ms = _v2_now_ms()
+-            enabled_domains = _v2_enabled_domains_for_policy(decisions, db)
+-            agg_kind = cmd["aggregate_kind"]
+-            if agg_kind in V2_REGIONAL_NAME_DOMAINS and V2_REGIONAL_NAME_PARENTS[agg_kind] in enabled_domains and agg_kind not in enabled_domains:
+-                raise ApiError(503, "SYNC_V2_REGIONAL_NAME_SCHEMA_REQUIRED", "Install the DEV regional-name migration before syncing names")
+-            if agg_kind not in enabled_domains:
+-                if agg_kind in (V2_MODULE_DOMAINS | V2_INVENTORY_DOMAINS | {"customer", "branch_settings", "work_items"}) and agg_kind not in V2_ENABLED_DOMAINS:
+-                    raise ApiError(409, "SYNC_V2_DOMAIN_UNSUPPORTED", f"Domain {agg_kind} is not enabled on this server yet")
+-                status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+-            elif agg_kind in V2_REGIONAL_NAME_DOMAINS:
+-                if not _v2_regional_authorized(decisions, session, agg_kind, cmd["body_obj"], cmd["function_key"]):
+-                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+-                else:
+-                    status, new_rev, aggregate, before_img = _v2_apply_regional_name(
+-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms)
+-            elif agg_kind in V2_INVENTORY_DOMAINS:
+-                if not _v2_authorize_inventory_command(decisions, session, agg_kind, cmd["function_key"]):
+-                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+-                elif agg_kind == "inv_unit":
+-                    status, new_rev, aggregate, before_img = _v2_apply_inv_unit(
+-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+-                    )
+-                elif agg_kind == "inv_category":
+-                    status, new_rev, aggregate, before_img = _v2_apply_inv_category(
+-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+-                    )
+-                elif agg_kind == "inv_product":
+-                    status, new_rev, aggregate, before_img = _v2_apply_inv_product(
+-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+-                    )
+-                elif agg_kind == "inv_branch_item":
+-                    status, new_rev, aggregate, before_img = _v2_apply_inv_branch_item(
+-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+-                    )
+-                elif agg_kind == "inv_stock_movement":
+-                    status, new_rev, aggregate, before_img = _v2_apply_inv_stock_movement(
+-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms,
+-                        engine=engine,
+-                    )
+-                elif agg_kind == "inv_unit_conversion":
+-                    status, new_rev, aggregate, before_img = _v2_apply_inv_unit_conversion(
+-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+-                    )
+-                elif agg_kind == "inv_stock_reservation":
+-                    status, new_rev, aggregate, before_img = _v2_apply_inv_stock_reservation(
+-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+-                    )
+-                elif agg_kind == "inv_stock_cost":
+-                    status, new_rev, aggregate, before_img = _v2_apply_inv_stock_cost(
+-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+-                    )
+-                else:
+-                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+-            elif agg_kind in V2_MODULE_DOMAINS:
+-                if not _v2_authorize_module_command(decisions, session, agg_kind, cmd["function_key"]):
+-                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+-                else:
+-                    status, new_rev, aggregate, before_img = _v2_apply_module_domain(
+-                        db, scope, agg_kind, cmd["aggregate_uid"], cmd["body_obj"],
+-                        cmd["base_revision"], now_ms, function_key=cmd["function_key"], decisions=decisions, operation_uid=cmd["operation_uid"]
+-                    )
+-            else:
+-                decision = decisions.get(cmd["function_key"])
+-                if decision is None and agg_kind in ("branch_settings", "work_items"):
+-                    if cmd["function_key"].startswith("inventory."):
+-                        if _v2_authorize_inventory_command(decisions, session, "inv_stock_movement", cmd["function_key"]):
+-                            decision = type("_Ok", (), {"allowed": True})()
+-                    else:
+-                        decision = decisions.get("admin.manage") or decisions.get("admin.view")
+-                if decision is None or not decision.allowed:
+-                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+-                elif agg_kind == "customer":
+-                    status, new_rev, aggregate, before_img = _v2_apply_customer(
+-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
++        cmd_engine = (
++            "financial_v2"
++            if cmd["aggregate_kind"] in _V2_FINANCIAL_DOMAINS
++            else ("settings_sync" if cmd["aggregate_kind"] in ("branch_settings", *V2_REGIONAL_NAME_DOMAINS) else "business_v2")
++        )
++        with operation_trace_scope(
++            sync_engine=cmd_engine,
++            domain=cmd["aggregate_kind"],
++            operation_uid=cmd["operation_uid"],
++            local_seq=cmd["local_seq"],
++            aggregate_kind=cmd["aggregate_kind"],
++            aggregate_uid=cmd["aggregate_uid"],
++            request_hash=cmd["request_hash"],
++        ):
++            cmd_replayed = False
++            cmd_status = None
++            cmd_change_seq = None
++            cmd_new_rev = None
++            try:
++                with begin_transaction(engine) as db:
++                    if not _v2_has_schema(db):
++                        raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
++                    scope, _, decisions, _, installation_uid, branch = _v2_load_context(
++                        db, session, lock_branch=True, engine=engine
+                     )
+-                elif agg_kind == "branch_settings":
+-                    if str(session.get("role_code") or "").strip().lower() not in ("owner", "manager"):
+-                        status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+-                    else:
+-                        status, new_rev, aggregate, before_img = _v2_apply_branch_settings(
+-                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+-                        )
+-                elif agg_kind == "work_items":
+-                    role_l = str(session.get("role_code") or "").strip().lower()
+-                    wi_state = str(((cmd["body_obj"].get("fields") or {}) if isinstance(cmd["body_obj"].get("fields"), dict) else {}).get("state") or "PENDING_REVIEW").strip().upper()
+-                    if role_l not in ("owner", "manager") and (cmd["body_obj"].get("action") == "cancel" or wi_state in ("APPROVED", "REJECTED")):
++                    update_operation_trace(installation_uid=installation_uid)
++                    epoch = _v2_ensure_epoch(db, scope, branch)
++                    _v2_verify_scope(body, scope, installation_uid, epoch)
++                    envelope = _v2_scope_envelope(scope, installation_uid, epoch)
++                    if cmd["actor_uid"] != str(scope["uid"]):
++                        raise ApiError(403, "ACTOR_MISMATCH", "Command actor does not match authenticated user")
++
++                    existing = db.execute(text("""
++                        SELECT installation_uid, request_hash, result_code
++                        FROM ops_replica_log
++                        WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:op
++                    """), {"tid": scope["tid"], "bid": scope["bid"], "op": cmd["operation_uid"]}).mappings().first()
++                    if existing is not None:
++                        if (existing["installation_uid"] != installation_uid
++                                or existing["request_hash"] != cmd["request_hash"]):
++                            raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Operation UID reused with different content")
++                        cmd_replayed = True
++                        cmd_status = existing["result_code"]
++                        update_operation_trace(attempt_outcome="REPLAYED")
++                        receipts.append({
++                            "operation_uid": cmd["operation_uid"],
++                            "request_hash": cmd["request_hash"],
++                            "status": existing["result_code"],
++                        })
++                        continue
++
++                    dup_seq = db.execute(text("""
++                        SELECT record_uid FROM ops_replica_log
++                        WHERE tenant_id=:tid AND branch_id=:bid AND installation_uid=:inst AND local_seq=:seq
++                    """), {"tid": scope["tid"], "bid": scope["bid"], "inst": installation_uid, "seq": cmd["local_seq"]}).first()
++                    if dup_seq is not None:
++                        raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Installation sequence reused")
++
++                    now_ms = _v2_now_ms()
++                    enabled_domains = _v2_enabled_domains_for_policy(decisions, db)
++                    agg_kind = cmd["aggregate_kind"]
++                    if agg_kind in V2_REGIONAL_NAME_DOMAINS and V2_REGIONAL_NAME_PARENTS[agg_kind] in enabled_domains and agg_kind not in enabled_domains:
++                        raise ApiError(503, "SYNC_V2_REGIONAL_NAME_SCHEMA_REQUIRED", "Install the DEV regional-name migration before syncing names")
++                    if agg_kind not in enabled_domains:
++                        if agg_kind in (V2_MODULE_DOMAINS | V2_INVENTORY_DOMAINS | {"customer", "branch_settings", "work_items"}) and agg_kind not in V2_ENABLED_DOMAINS:
++                            raise ApiError(409, "SYNC_V2_DOMAIN_UNSUPPORTED", f"Domain {agg_kind} is not enabled on this server yet")
+                         status, new_rev, aggregate, before_img = "REJECTED", None, None, None
++                    elif agg_kind in V2_REGIONAL_NAME_DOMAINS:
++                        if not _v2_regional_authorized(decisions, session, agg_kind, cmd["body_obj"], cmd["function_key"]):
++                            status, new_rev, aggregate, before_img = "REJECTED", None, None, None
++                        else:
++                            status, new_rev, aggregate, before_img = _v2_apply_regional_name(
++                                db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms)
++                    elif agg_kind in V2_INVENTORY_DOMAINS:
++                        if not _v2_authorize_inventory_command(decisions, session, agg_kind, cmd["function_key"]):
++                            status, new_rev, aggregate, before_img = "REJECTED", None, None, None
++                        elif agg_kind == "inv_unit":
++                            status, new_rev, aggregate, before_img = _v2_apply_inv_unit(
++                                db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
++                            )
++                        elif agg_kind == "inv_category":
++                            status, new_rev, aggregate, before_img = _v2_apply_inv_category(
++                                db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
++                            )
++                        elif agg_kind == "inv_product":
++                            status, new_rev, aggregate, before_img = _v2_apply_inv_product(
++                                db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
++                            )
++                        elif agg_kind == "inv_branch_item":
++                            status, new_rev, aggregate, before_img = _v2_apply_inv_branch_item(
++                                db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
++                            )
++                        elif agg_kind == "inv_stock_movement":
++                            status, new_rev, aggregate, before_img = _v2_apply_inv_stock_movement(
++                                db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms,
++                                engine=engine,
++                            )
++                        elif agg_kind == "inv_unit_conversion":
++                            status, new_rev, aggregate, before_img = _v2_apply_inv_unit_conversion(
++                                db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
++                            )
++                        elif agg_kind == "inv_stock_reservation":
++                            status, new_rev, aggregate, before_img = _v2_apply_inv_stock_reservation(
++                                db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
++                            )
++                        elif agg_kind == "inv_stock_cost":
++                            status, new_rev, aggregate, before_img = _v2_apply_inv_stock_cost(
++                                db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
++                            )
++                        else:
++                            status, new_rev, aggregate, before_img = "REJECTED", None, None, None
++                    elif agg_kind in V2_MODULE_DOMAINS:
++                        if not _v2_authorize_module_command(decisions, session, agg_kind, cmd["function_key"]):
++                            status, new_rev, aggregate, before_img = "REJECTED", None, None, None
++                        else:
++                            status, new_rev, aggregate, before_img = _v2_apply_module_domain(
++                                db, scope, agg_kind, cmd["aggregate_uid"], cmd["body_obj"],
++                                cmd["base_revision"], now_ms, function_key=cmd["function_key"], decisions=decisions, operation_uid=cmd["operation_uid"]
++                            )
+                     else:
+-                        status, new_rev, aggregate, before_img = _v2_apply_work_items(
+-                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
++                        decision = decisions.get(cmd["function_key"])
++                        if decision is None and agg_kind in ("branch_settings", "work_items"):
++                            if cmd["function_key"].startswith("inventory."):
++                                if _v2_authorize_inventory_command(decisions, session, "inv_stock_movement", cmd["function_key"]):
++                                    decision = type("_Ok", (), {"allowed": True})()
++                            else:
++                                decision = decisions.get("admin.manage") or decisions.get("admin.view")
++                        if decision is None or not decision.allowed:
++                            status, new_rev, aggregate, before_img = "REJECTED", None, None, None
++                        elif agg_kind == "customer":
++                            status, new_rev, aggregate, before_img = _v2_apply_customer(
++                                db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
++                            )
++                        elif agg_kind == "branch_settings":
++                            if str(session.get("role_code") or "").strip().lower() not in ("owner", "manager"):
++                                status, new_rev, aggregate, before_img = "REJECTED", None, None, None
++                            else:
++                                status, new_rev, aggregate, before_img = _v2_apply_branch_settings(
++                                    db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
++                                )
++                        elif agg_kind == "work_items":
++                            role_l = str(session.get("role_code") or "").strip().lower()
++                            wi_state = str(((cmd["body_obj"].get("fields") or {}) if isinstance(cmd["body_obj"].get("fields"), dict) else {}).get("state") or "PENDING_REVIEW").strip().upper()
++                            if role_l not in ("owner", "manager") and (cmd["body_obj"].get("action") == "cancel" or wi_state in ("APPROVED", "REJECTED")):
++                                status, new_rev, aggregate, before_img = "REJECTED", None, None, None
++                            else:
++                                status, new_rev, aggregate, before_img = _v2_apply_work_items(
++                                    db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
++                                )
++                        else:
++                            status, new_rev, aggregate, before_img = "REJECTED", None, None, None
++
++                    change_seq = None
++                    event_body = None
++                    if status == "APPLIED":
++                        head = int(branch.get("replica_head_seq") or 0)
++                        change_seq = head + 1
++                        db.execute(text("""
++                            UPDATE org_tenants SET replica_head_seq=:next
++                            WHERE tenant_id=:tid AND branch_id=:bid
++                        """), {**scope, "next": change_seq})
++                        event_body = json.dumps(
++                            aggregate, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                         )
+-                else:
+-                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
++                        if sa_inspect(db).has_table("ops_revision_audit"):
++                            db.execute(text("""
++                                INSERT INTO ops_revision_audit
++                                (tenant_id,branch_id,record_uid,aggregate_kind,aggregate_uid,rev_no,
++                                 actor_uid,device_ref,operation_uid,event_ms,before_patch,after_patch,
++                                 record_version,modified_at_ms)
++                                VALUES (:tid,:bid,:ruid,:kind,:auid,:rev,:actor,:dev,:op,:now,
++                                        :before,:after,1,:now)
++                            """), {
++                                **scope, "ruid": str(uuid4()), "kind": cmd["aggregate_kind"],
++                                "auid": cmd["aggregate_uid"], "rev": new_rev,
++                                "actor": cmd["actor_uid"], "dev": str(scope["did"]),
++                                "op": cmd["operation_uid"], "now": now_ms,
++                                "before": None if before_img is None else json.dumps(before_img, default=str),
++                                "after": event_body,
++                            })
+ 
+-            change_seq = None
+-            event_body = None
+-            if status == "APPLIED":
+-                head = int(branch.get("replica_head_seq") or 0)
+-                change_seq = head + 1
+-                db.execute(text("""
+-                    UPDATE org_tenants SET replica_head_seq=:next
+-                    WHERE tenant_id=:tid AND branch_id=:bid
+-                """), {**scope, "next": change_seq})
+-                event_body = json.dumps(
+-                    aggregate, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+-                )
+-                if sa_inspect(db).has_table("ops_revision_audit"):
+                     db.execute(text("""
+-                        INSERT INTO ops_revision_audit
+-                        (tenant_id,branch_id,record_uid,aggregate_kind,aggregate_uid,rev_no,
+-                         actor_uid,device_ref,operation_uid,event_ms,before_patch,after_patch,
+-                         record_version,modified_at_ms)
+-                        VALUES (:tid,:bid,:ruid,:kind,:auid,:rev,:actor,:dev,:op,:now,
+-                                :before,:after,1,:now)
++                        INSERT INTO ops_replica_log
++                        (tenant_id,branch_id,record_uid,installation_uid,local_seq,
++                         aggregate_kind,aggregate_uid,actor_uid,policy_revision,
++                         base_revision,result_revision,result_code,request_hash,
++                         change_seq,event_body,processed_ms,record_version,modified_at_ms)
++                        VALUES (:tid,:bid,:op,:inst,:lseq,:kind,:auid,:actor,:pol,
++                                :base,:res_rev,:status,:rhash,:cseq,:ebody,:now,1,:now)
+                     """), {
+-                        **scope, "ruid": str(uuid4()), "kind": cmd["aggregate_kind"],
+-                        "auid": cmd["aggregate_uid"], "rev": new_rev,
+-                        "actor": cmd["actor_uid"], "dev": str(scope["did"]),
+-                        "op": cmd["operation_uid"], "now": now_ms,
+-                        "before": None if before_img is None else json.dumps(before_img, default=str),
+-                        "after": event_body,
++                        **scope, "op": cmd["operation_uid"], "inst": installation_uid,
++                        "lseq": cmd["local_seq"], "kind": cmd["aggregate_kind"],
++                        "auid": cmd["aggregate_uid"], "actor": cmd["actor_uid"],
++                        "pol": cmd["policy_revision"], "base": cmd["base_revision"],
++                        "res_rev": new_rev, "status": status, "rhash": cmd["request_hash"],
++                        "cseq": change_seq, "ebody": event_body, "now": now_ms,
+                     })
+-
+-            db.execute(text("""
+-                INSERT INTO ops_replica_log
+-                (tenant_id,branch_id,record_uid,installation_uid,local_seq,
+-                 aggregate_kind,aggregate_uid,actor_uid,policy_revision,
+-                 base_revision,result_revision,result_code,request_hash,
+-                 change_seq,event_body,processed_ms,record_version,modified_at_ms)
+-                VALUES (:tid,:bid,:op,:inst,:lseq,:kind,:auid,:actor,:pol,
+-                        :base,:res_rev,:status,:rhash,:cseq,:ebody,:now,1,:now)
+-            """), {
+-                **scope, "op": cmd["operation_uid"], "inst": installation_uid,
+-                "lseq": cmd["local_seq"], "kind": cmd["aggregate_kind"],
+-                "auid": cmd["aggregate_uid"], "actor": cmd["actor_uid"],
+-                "pol": cmd["policy_revision"], "base": cmd["base_revision"],
+-                "res_rev": new_rev, "status": status, "rhash": cmd["request_hash"],
+-                "cseq": change_seq, "ebody": event_body, "now": now_ms,
+-            })
+-            receipts.append({
+-                "operation_uid": cmd["operation_uid"],
+-                "request_hash": cmd["request_hash"],
+-                "status": status,
+-            })
++                    cmd_status = status
++                    cmd_change_seq = change_seq
++                    cmd_new_rev = new_rev
++                    update_operation_trace(
++                        attempt_outcome=status,
++                        change_seq=change_seq,
++                        result_revision=new_rev,
++                    )
++                    receipts.append({
++                        "operation_uid": cmd["operation_uid"],
++                        "request_hash": cmd["request_hash"],
++                        "status": status,
++                    })
++                emit_trace(
++                    "sync_operation_completed",
++                    stage="sync_v2_commands",
++                    attempt_outcome=cmd_status,
++                    change_seq=cmd_change_seq,
++                    result_revision=cmd_new_rev,
++                    commit_confirmed=True,
++                )
++            finally:
++                if cmd_replayed:
++                    emit_trace(
++                        "sync_operation_replayed",
++                        stage="sync_v2_commands",
++                        attempt_outcome="REPLAYED",
++                    )
+     return {**(envelope or {}), "receipts": receipts}
+ 
+ 
+@@ -4550,7 +4633,7 @@ def v2_changes(session: dict, args) -> dict:
+     if filter_ver != V2_FILTER_VERSION:
+         raise ApiError(400, "UNSUPPORTED_FILTER_VERSION", "Unsupported filter_version")
+     engine = get_engine()
+-    with engine.begin() as db:
++    with begin_transaction(engine) as db:
+         if not _v2_has_schema(db):
+             raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
+         scope, _, decisions, _, installation_uid, branch = _v2_load_context(
+@@ -4577,7 +4660,7 @@ def v2_changes(session: dict, args) -> dict:
+         placeholders = ",".join(f":d{i}" for i in range(len(domains)))
+         dom_params = {f"d{i}": d for i, d in enumerate(domains)}
+         rows = db.execute(text(f"""
+-            SELECT change_seq, aggregate_kind, aggregate_uid, base_revision,
++            SELECT record_uid, change_seq, aggregate_kind, aggregate_uid, base_revision,
+                    result_revision, event_body
+             FROM ops_replica_log
+             WHERE tenant_id=:tid AND branch_id=:bid AND result_code='APPLIED'
+@@ -4598,6 +4681,30 @@ def v2_changes(session: dict, args) -> dict:
+         "tenant_uid": str(scope["tid"]),
+         "aggregate": json.loads(r["event_body"]) if r["event_body"] else {},
+     } for r in page]
++    emit_trace(
++        "peer_pull_served",
++        stage="sync_v2_changes",
++        sync_engine="business_v2",
++        domain=stream,
++        installation_uid=installation_uid,
++        change_seq=scanned_through,
++        row_count=len(changes),
++        peer_sqlite_committed=False,
++    )
++    for row in page:
++        emit_trace(
++            "peer_pull_change_served",
++            stage="sync_v2_changes",
++            sync_engine="financial_v2" if row["aggregate_kind"] in _V2_FINANCIAL_DOMAINS else "business_v2",
++            domain=row["aggregate_kind"],
++            installation_uid=installation_uid,
++            origin_operation_uid=row["record_uid"],
++            aggregate_kind=row["aggregate_kind"],
++            aggregate_uid=row["aggregate_uid"],
++            change_seq=int(row["change_seq"]),
++            result_revision=int(row["result_revision"]),
++            peer_sqlite_committed=False,
++        )
+     return {
+         **_v2_scope_envelope(scope, installation_uid, epoch),
+         "stream": stream,
+@@ -4617,48 +4724,59 @@ def v2_checkpoints(session: dict, body: dict) -> dict:
+     if filter_ver != V2_FILTER_VERSION:
+         raise ApiError(400, "UNSUPPORTED_FILTER_VERSION", "Unsupported filter_version")
+     engine = get_engine()
+-    with engine.begin() as db:
+-        if not _v2_has_schema(db):
+-            raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
+-        scope, _, decisions, _, installation_uid, branch = _v2_load_context(
+-            db, session, lock_branch=True, engine=engine
+-        )
+-        epoch = _v2_ensure_epoch(db, scope, branch)
+-        _v2_verify_scope(body, scope, installation_uid, epoch)
+-        _v2_stream_domains(stream, _v2_enabled_domains_for_policy(decisions, db))
+-        head_seq = int(branch.get("replica_head_seq") or 0)
+-        if applied_seq > head_seq:
+-            raise ApiError(400, "INVALID_CHECKPOINT", "applied_seq exceeds branch head sequence")
+-        now_ms = _v2_now_ms()
+-        existing = db.execute(text("""
+-            SELECT record_uid FROM syn_replica_checkpoints
+-            WHERE tenant_id=:tid AND branch_id=:bid AND installation_uid=:inst
+-              AND stream_key=:stream AND filter_version=:fver
+-        """), {
+-            "tid": scope["tid"], "bid": scope["bid"], "inst": installation_uid,
+-            "stream": stream, "fver": filter_ver,
+-        }).mappings().first()
+-        if existing is None:
+-            db.execute(text("""
+-                INSERT INTO syn_replica_checkpoints
+-                (tenant_id,branch_id,record_uid,installation_uid,stream_key,
+-                 filter_version,epoch,applied_seq,confirmed_ms,record_version,modified_at_ms)
+-                VALUES (:tid,:bid,:ruid,:inst,:stream,:fver,:epoch,:seq,:now,1,:now)
+-            """), {
+-                **scope, "ruid": str(uuid4()), "inst": installation_uid,
+-                "stream": stream, "fver": filter_ver, "epoch": epoch,
+-                "seq": applied_seq, "now": now_ms,
+-            })
+-        else:
+-            db.execute(text("""
+-                UPDATE syn_replica_checkpoints
+-                SET epoch=:epoch, applied_seq=:seq, confirmed_ms=:now,
+-                    record_version=record_version+1, modified_at_ms=:now
+-                WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
++    with operation_trace_scope(sync_engine="business_v2", domain=stream, applied_seq=applied_seq):
++        with begin_transaction(engine) as db:
++            if not _v2_has_schema(db):
++                raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
++            scope, _, decisions, _, installation_uid, branch = _v2_load_context(
++                db, session, lock_branch=True, engine=engine
++            )
++            update_operation_trace(installation_uid=installation_uid)
++            epoch = _v2_ensure_epoch(db, scope, branch)
++            _v2_verify_scope(body, scope, installation_uid, epoch)
++            _v2_stream_domains(stream, _v2_enabled_domains_for_policy(decisions, db))
++            head_seq = int(branch.get("replica_head_seq") or 0)
++            if applied_seq > head_seq:
++                raise ApiError(400, "INVALID_CHECKPOINT", "applied_seq exceeds branch head sequence")
++            now_ms = _v2_now_ms()
++            existing = db.execute(text("""
++                SELECT record_uid FROM syn_replica_checkpoints
++                WHERE tenant_id=:tid AND branch_id=:bid AND installation_uid=:inst
++                  AND stream_key=:stream AND filter_version=:fver
+             """), {
+-                "tid": scope["tid"], "epoch": epoch, "seq": applied_seq, "now": now_ms,
+-                "bid": scope["bid"], "ruid": existing["record_uid"],
+-            })
++                "tid": scope["tid"], "bid": scope["bid"], "inst": installation_uid,
++                "stream": stream, "fver": filter_ver,
++            }).mappings().first()
++            if existing is None:
++                db.execute(text("""
++                    INSERT INTO syn_replica_checkpoints
++                    (tenant_id,branch_id,record_uid,installation_uid,stream_key,
++                     filter_version,epoch,applied_seq,confirmed_ms,record_version,modified_at_ms)
++                    VALUES (:tid,:bid,:ruid,:inst,:stream,:fver,:epoch,:seq,:now,1,:now)
++                """), {
++                    **scope, "ruid": str(uuid4()), "inst": installation_uid,
++                    "stream": stream, "fver": filter_ver, "epoch": epoch,
++                    "seq": applied_seq, "now": now_ms,
++                })
++            else:
++                db.execute(text("""
++                    UPDATE syn_replica_checkpoints
++                    SET epoch=:epoch, applied_seq=:seq, confirmed_ms=:now,
++                        record_version=record_version+1, modified_at_ms=:now
++                    WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
++                """), {
++                    "tid": scope["tid"], "epoch": epoch, "seq": applied_seq, "now": now_ms,
++                    "bid": scope["bid"], "ruid": existing["record_uid"],
++                })
++        emit_trace(
++            "peer_checkpoint_confirmed",
++            stage="sync_v2_checkpoints",
++            sync_engine="business_v2",
++            domain=stream,
++            installation_uid=installation_uid,
++            applied_seq=applied_seq,
++            commit_confirmed=True,
++        )
+     return {
+         **_v2_scope_envelope(scope, installation_uid, epoch),
+         "stream": stream,
+@@ -4715,12 +4833,21 @@ def v2_record_check(session: dict, body: dict) -> dict:
+         raise ApiError(400, "RECORD_CHECK_UNSUPPORTED", "Record type is not supported")
+     _v2_graph_uid(uid)
+     engine = get_engine()
+-    with engine.begin() as db:
++    with begin_transaction(engine) as db:
+         if not _v2_has_schema(db):
+             raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
+         scope, _, decisions, _, installation, branch = _v2_load_context(
+             db, session, lock_branch=True, engine=engine
+         )
++        emit_trace(
++            "record_check_executed",
++            stage="sync_v2_record_check",
++            sync_engine="financial_v2" if domain == "sales_document" else "business_v2",
++            domain=domain,
++            installation_uid=installation,
++            aggregate_kind=domain,
++            aggregate_uid=uid,
++        )
+         epoch = branch["replica_epoch"]
+         if not epoch:
+             raise ApiError(409, "REPLICA_SCOPE_MISMATCH", "Sync capabilities must be checked first")
+@@ -4790,7 +4917,7 @@ def v2_snapshot(session: dict, args) -> dict:
+     if filter_ver != V2_FILTER_VERSION:
+         raise ApiError(400, "UNSUPPORTED_FILTER_VERSION", "Unsupported filter_version")
+     engine = get_engine()
+-    with engine.begin() as db:
++    with begin_transaction(engine) as db:
+         if not _v2_has_schema(db):
+             raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
+         scope, _, decisions, _, installation_uid, branch = _v2_load_context(
+@@ -4801,6 +4928,15 @@ def v2_snapshot(session: dict, args) -> dict:
+         enabled = _v2_enabled_domains_for_policy(decisions, db)
+         domains = sorted(_v2_stream_domains(stream, enabled))
+         head_seq = int(branch.get("replica_head_seq") or 0)
++        emit_trace(
++            "snapshot_served",
++            stage="sync_v2_snapshot",
++            sync_engine="business_v2",
++            domain=stream,
++            installation_uid=installation_uid,
++            change_seq=head_seq,
++            peer_sqlite_committed=False,
++        )
+         items = []
+         regional_types = [entity for entity in _REGIONAL_ENTITIES if "regional_name_" + entity.lower() in domains]
+         if regional_types:
+diff --git a/app/modules/voice_models/routes.py b/app/modules/voice_models/routes.py
+index df3a48b..0872fed 100644
+--- a/app/modules/voice_models/routes.py
++++ b/app/modules/voice_models/routes.py
+@@ -1,9 +1,11 @@
+ """Authenticated Cloudflare R2 presigned endpoints for branch Voice Models."""
++
+ from flask import Blueprint, g, request
+ 
+ from app.core.errors import ApiError
+ from app.core.response import success
+ from app.core.security import require_authentication
++from app.core.tracing import tag_request_trace
+ from app.modules.voice_models import service
+ 
+ blueprint = Blueprint("voice_models", __name__)
+@@ -12,6 +14,7 @@ blueprint = Blueprint("voice_models", __name__)
+ @blueprint.post("/voice-models/upload-url")
+ @require_authentication
+ def upload_url():
++    tag_request_trace(sync_engine="media_sync", domain="voice_models")
+     body = request.get_json(silent=True)
+     if not isinstance(body, dict):
+         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+@@ -21,4 +24,5 @@ def upload_url():
+ @blueprint.get("/voice-models/latest")
+ @require_authentication
+ def latest_model():
++    tag_request_trace(sync_engine="media_sync", domain="voice_models")
+     return success(service.get_latest_model_url(g.auth_session))
