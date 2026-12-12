@@ -1,0 +1,981 @@
+diff --git a/app/modules/sync/service.py b/app/modules/sync/service.py
+index 4bd39b4..4929830 100644
+--- a/app/modules/sync/service.py
++++ b/app/modules/sync/service.py
+@@ -23,92 +23,61 @@ from app.modules.sync.business.customers import (
+     normalize_customer_fields as _normalize_v2_customer_fields,
+ )
+ 
+-DEFAULT_LIMIT = 50
+-MAX_LIMIT = 100
+-MAX_PROBE_LENGTH = 80
+-
+-BRANCH_SQL = text("""
+-SELECT t.tenant_id,t.branch_id,t.tenant_name,t.branch_name,t.sync_revision,
+-       t.tenant_status,t.branch_status
+-FROM org_tenants t
+-WHERE t.tenant_id=:tid AND t.branch_id=:bid
+-  AND t.tenant_status='active' AND t.branch_status='active'
+-""")
+-
+-SCOPE_SQL = text("""
+-SELECT t.tenant_id,t.branch_id,t.tenant_name,t.branch_name,t.sync_revision,
+-       p.plan_code
+-FROM org_tenants t
+-JOIN org_devices d ON d.device_id=:did AND d.branch_id=t.branch_id AND d.tenant_id=t.tenant_id
+-JOIN org_licenses l ON l.license_id=d.license_id AND l.branch_id=t.branch_id AND l.tenant_id=t.tenant_id
+-JOIN org_plans p ON p.plan_id=l.plan_id
+-WHERE t.tenant_id=:tid AND t.branch_id=:bid
+-  AND t.tenant_status='active' AND t.branch_status='active'
+-  AND l.status='active'
+-""")
+-
+-CATALOG_SQL = text("""
+-SELECT bp.product_id,p.product_code,p.product_name,p.product_type,
+-       p.track_stock,p.barcode,p.category_id,c.category_name,
+-       p.unit_id,u.unit_symbol,u.quantity_decimals,
+-       bp.selling_price,bp.is_available,bp.is_visible_online,
+-       bp.record_version
+-FROM mst_branch_products bp
+-JOIN mst_products p ON p.product_id=bp.product_id
+-JOIN mst_categories c ON c.category_id=p.category_id
+-JOIN mst_units u ON u.unit_id=p.unit_id
+-WHERE bp.tenant_id=:tid AND bp.branch_id=:bid
+-  AND bp.product_id>:after_id
+-  AND p.status='active' AND c.status='active' AND u.status='active'
+-ORDER BY bp.product_id
+-LIMIT :limit
+-""")
+-
+-CHANGE_SQL = text("""
+-SELECT change_seq,entity_type,entity_key,record_version,change_kind,
+-       origin_operation_id
+-FROM ops_sync_changes
+-WHERE tenant_id=:tid AND branch_id=:bid AND change_seq>:cursor
+-ORDER BY change_seq LIMIT :limit
+-""")
+-
+-OPERATION_SQL = text("""
+-SELECT operation_id,device_id,request_sha256,process_status,result_code,
+-       result_entity_key,last_change_seq
+-FROM ops_sync_operations
+-WHERE tenant_id=:tid AND branch_id=:bid AND operation_id=:opid
+-""")
+-
+-INSERT_RECEIPT_SQL = text("""
+-INSERT INTO ops_sync_operations
+-(tenant_id,branch_id,device_id,user_id,operation_id,local_sequence,
+- request_sha256,entity_type,entity_key,operation_kind,process_status,
+- result_code,result_entity_key,last_change_seq)
+-VALUES
+-(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,'sync_probe',:entity_key,
+- 'update','applied','PROBE_ACCEPTED',:entity_key,:seq)
+-""")
+-
+-SEQUENCE_SQL = text("""
+-SELECT operation_id FROM ops_sync_operations
+-WHERE device_id=:did AND local_sequence=:local_seq
+-""")
+-
+-INSERT_CHANGE_SQL = text("""
+-INSERT INTO ops_sync_changes
+-(tenant_id,branch_id,change_seq,entity_type,entity_key,
+- record_version,change_kind,origin_operation_id)
+-VALUES (:tid,:bid,:seq,'sync_probe',:entity_key,1,'upsert',:opid)
+-""")
+-
+-def _active(session=None):
+-    return pilot.enabled("KALLAH_SYNC_PHASE0_ENABLED", session, "inventory.view")
+-
+-
+-def _enabled(session):
+-    if not _active(session):
+-        raise ApiError(503, "SYNC_DISABLED", "Phase-0 sync is not enabled for this device")
+-
++from app.modules.sync.shared.primitives import (
++    BRANCH_SQL,
++    CATALOG_SQL,
++    CHANGE_SQL,
++    DEFAULT_LIMIT,
++    INSERT_CHANGE_SQL,
++    INSERT_RECEIPT_SQL,
++    MAX_LIMIT,
++    MAX_PROBE_LENGTH,
++    MAX_SNAPSHOT_PRODUCTS,
++    OPERATION_SQL,
++    SCOPE_SQL,
++    SEQUENCE_SQL,
++    _active,
++    _actor,
++    _branch,
++    _enabled,
++    _lock_clause,
++    _positive,
++    _row,
++    _uuid,
++    _v2_decimal_to_milli,
++    _v2_decimal_to_paise,
++    _v2_milli_to_decimal_str,
++    _v2_paise_to_decimal_str,
++    resolve_branch,
++    resolve_engine,
++)
++from app.modules.sync.shared.identity import (
++    _REGIONAL_LANGUAGES,
++    _v2_get_identity,
++    _v2_inventory_revision,
++    _v2_projection_required,
++    _v2_table_cols,
++    _v2_table_has_columns,
++    _v2_upsert_identity,
++    _v2_validate_regional_snapshot,
++)
++from app.modules.sync.v2.constants import (
++    V2_CONTRACT_VERSION,
++    V2_ENABLED_DOMAINS,
++    V2_FILTER_VERSION,
++    V2_HEX64_RE,
++    V2_IDENTIFIER_RE,
++    V2_INVENTORY_DOMAINS,
++    V2_MAX_CHANGES,
++    V2_MAX_COMMANDS,
++    V2_MAX_SNAPSHOT_ITEMS,
++    V2_MODULE_DOMAINS,
++    V2_PAGE_DOMAINS,
++    V2_REGIONAL_NAME_DOMAINS,
++    V2_REGIONAL_NAME_PARENTS,
++    V2_SCHEMA_MAX,
++    V2_SCHEMA_MIN,
++)
+ 
+ def capabilities(session: dict) -> dict:
+     """Authenticated owner-only configuration visibility, no DB secrets."""
+@@ -126,69 +95,6 @@ def capabilities(session: dict) -> dict:
+         "ready_for_production": False,
+     }
+ 
+-def _actor(session: dict, *, write: bool = False, require_enabled: bool = True) -> dict:
+-    if require_enabled:
+-        _enabled(session)
+-    if not isinstance(session, dict):
+-        raise ApiError(401, "AUTH_REQUIRED", "Authentication required")
+-    for key in ("tenant_id", "branch_id", "device_id", "user_id"):
+-        v = session.get(key)
+-        if type(v) is not int or v <= 0:
+-            raise ApiError(401, "INVALID_SESSION", "Invalid device scope")
+-    # Until a signed effective permission snapshot is approved, expose this
+-    # Phase-0-only diagnostic transport to the owner, never staff.
+-    if session.get("role_code") != "owner":
+-        raise ApiError(403, "NOT_ALLOWED", "Owner authorization required")
+-    return {
+-        "tid": session["tenant_id"], "bid": session["branch_id"],
+-        "did": session["device_id"], "uid": session["user_id"],
+-    }
+-
+-def _positive(value, field, *, allow_zero=False, default=None, maximum=None):
+-    if value is None:
+-        if default is not None:
+-            return default
+-        raise ApiError(400, "INVALID_INPUT", f"{field} is required")
+-    try:
+-        # Reject bools, floats, negative values, scientific notation.
+-        s = str(value)
+-        if not re.fullmatch(r"0|[1-9][0-9]{0,17}", s):
+-            raise ValueError()
+-        n = int(s)
+-    except (TypeError, ValueError):
+-        raise ApiError(400, "INVALID_INPUT", f"Invalid {field}")
+-    if (n < 0 if allow_zero else n <= 0) or (maximum is not None and n > maximum):
+-        raise ApiError(400, "INVALID_INPUT", f"Invalid {field}")
+-    return n
+-
+-def _uuid(value):
+-    try:
+-        normalized = str(UUID(str(value)))
+-        if len(str(value)) != 36:
+-            raise ValueError()
+-        return normalized
+-    except (ValueError, TypeError, AttributeError):
+-        raise ApiError(400, "INVALID_OPERATION", "Invalid operation ID")
+-
+-def _row(conn, query, args):
+-    return conn.execute(query, args).mappings().first()
+-
+-def _lock_clause(engine):
+-    # SQLite is only used for deterministic unit tests. It has no MySQL row
+-    # locks, so those tests are NOT concurrency/prod-DB proof.
+-    return "" if engine.dialect.name == "sqlite" else " FOR UPDATE"
+-
+-def _branch(conn, scope, *, lock=False, engine=None):
+-    query = BRANCH_SQL if not lock else text(str(BRANCH_SQL) + _lock_clause(engine))
+-    row = _row(conn, query, scope)
+-    if row is None:
+-        raise ApiError(403, "BRANCH_REVOKED", "Branch is unavailable")
+-    return row
+-
+-
+-MAX_SNAPSHOT_PRODUCTS = 10000
+-
+-
+ def bootstrap(session, after_product_id=0, limit=DEFAULT_LIMIT, expected_revision=None,
+               *, require_enabled=True, expected_catalog_snapshot=None):
+     """Bounded content-consistent branch projection, including global masters.
+@@ -439,130 +345,6 @@ def pull(session, cursor=0, limit=DEFAULT_LIMIT):
+ # signed snapshot recovery). Unsupported domains remain disabled.
+ # ---------------------------------------------------------------------------
+ 
+-V2_CONTRACT_VERSION = 2
+-V2_SCHEMA_MIN = 7
+-V2_SCHEMA_MAX = 11
+-V2_FILTER_VERSION = 1
+-V2_MAX_COMMANDS = 20
+-V2_MAX_CHANGES = 50
+-V2_MAX_SNAPSHOT_ITEMS = 5000
+-
+-# Only validated, domain-owned adapters are enabled.
+-V2_INVENTORY_DOMAINS = frozenset({
+-    "inv_unit",
+-    "inv_category",
+-    "inv_product",
+-    "inv_branch_item",
+-    "inv_stock_movement",
+-    "inv_unit_conversion",
+-    "inv_stock_reservation",
+-    "inv_stock_cost",
+-})
+-V2_MODULE_DOMAINS = frozenset({
+-    "supplier",
+-    "supplier_catalog",
+-    "crm_group",
+-    "crm_engagement",
+-    "sales_document",
+-    "order_document",
+-    "purchase_document",
+-    "return_document",
+-    "cash_register",
+-    "credit_obligation",
+-    "expense_entry",
+-    "staff_hr",
+-    "branch_ops",
+-    "asset_ops",
+-    "report_def",
+-})
+-V2_ENABLED_DOMAINS = (
+-    frozenset({"customer", "branch_settings", "work_items"})
+-    | V2_INVENTORY_DOMAINS
+-    | V2_MODULE_DOMAINS
+-)
+-V2_PAGE_DOMAINS = {
+-    "customers": frozenset({"customer", "crm_group", "crm_engagement", "credit_obligation"}),
+-    "people": frozenset({"customer", "supplier", "staff_hr"}),
+-    "suppliers": frozenset({"supplier", "supplier_catalog", "purchase_document", "credit_obligation"}),
+-    "sales": frozenset({
+-        "customer", "branch_settings", "sales_document", "cash_register",
+-        "credit_obligation", "inv_unit", "inv_category",
+-        "inv_product", "inv_branch_item", "inv_stock_movement",
+-        "inv_stock_reservation",
+-    }),
+-    "orders": frozenset({
+-        "customer", "branch_settings", "order_document", "inv_unit", "inv_category",
+-        "inv_product", "inv_branch_item", "inv_stock_movement", "inv_stock_reservation",
+-    }),
+-    "purchase": frozenset({
+-        "supplier", "supplier_catalog", "purchase_document",
+-        "branch_settings", "work_items", "inv_unit", "inv_category",
+-        "inv_product", "inv_branch_item", "inv_stock_movement",
+-        "inv_unit_conversion", "inv_stock_cost",
+-    }),
+-    "returns": frozenset({
+-        "customer", "supplier", "return_document", "sales_document", "cash_register",
+-        "branch_settings", "work_items", "inv_unit", "inv_category", "inv_product",
+-        "inv_branch_item", "inv_stock_movement", "inv_stock_reservation",
+-        "inv_stock_cost",
+-    }),
+-    "cash": frozenset({
+-        "cash_register", "sales_document", "expense_entry", "credit_obligation", "branch_settings",
+-    }),
+-    "credit": frozenset({
+-        "customer", "supplier", "credit_obligation", "cash_register", "sales_document",
+-    }),
+-    "credit_dues": frozenset({
+-        "customer", "supplier", "credit_obligation", "cash_register", "sales_document",
+-    }),
+-    "expenses": frozenset({
+-        "expense_entry", "cash_register", "work_items", "branch_settings",
+-    }),
+-    "employees": frozenset({
+-        "staff_hr", "work_items", "branch_settings",
+-    }),
+-    "branches": frozenset({
+-        "branch_ops", "branch_settings", "work_items", "inv_stock_movement",
+-    }),
+-    "assets": frozenset({
+-        "asset_ops", "work_items", "branch_settings",
+-    }),
+-    "reports": frozenset({
+-        "report_def", "sales_document", "purchase_document", "expense_entry",
+-        "cash_register", "credit_obligation", "inv_product", "inv_branch_item",
+-        "inv_stock_movement", "inv_stock_cost",
+-    }),
+-    "dashboard": frozenset({
+-        "customer", "supplier", "sales_document", "order_document", "purchase_document",
+-        "cash_register", "credit_obligation", "expense_entry",
+-        "branch_settings", "work_items", "inv_unit", "inv_category", "inv_product",
+-        "inv_branch_item", "inv_stock_movement", "inv_stock_cost",
+-    }),
+-    "administration": frozenset({"branch_settings", "work_items"}),
+-    "inventory": V2_INVENTORY_DOMAINS | frozenset({"work_items", "branch_settings"}),
+-}
+-# One polymorphic table, with parent-owned read filters to avoid exposing
+-# customer/supplier names to devices that only have inventory access.
+-V2_REGIONAL_NAME_PARENTS = {
+-    "regional_name_product": "inv_product",
+-    "regional_name_category": "inv_category",
+-    "regional_name_customer": "customer",
+-    "regional_name_supplier": "supplier",
+-}
+-V2_REGIONAL_NAME_DOMAINS = frozenset(V2_REGIONAL_NAME_PARENTS)
+-V2_ENABLED_DOMAINS = V2_ENABLED_DOMAINS | V2_REGIONAL_NAME_DOMAINS
+-V2_PAGE_DOMAINS["administration"] = V2_PAGE_DOMAINS["administration"] | {
+-    "inv_unit", "inv_category", "inv_product", "customer", "supplier",
+-}
+-V2_PAGE_DOMAINS = {
+-    page: kinds | {name for name, parent in V2_REGIONAL_NAME_PARENTS.items() if parent in kinds}
+-    for page, kinds in V2_PAGE_DOMAINS.items()
+-}
+-
+-V2_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+-V2_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+-
+-
+ def _v2_now_ms() -> int:
+     from datetime import datetime, timezone
+     return int(datetime.now(timezone.utc).timestamp() * 1000)
+@@ -660,20 +442,6 @@ def _v2_ensure_epoch(db, scope, branch):
+     """), scope).mappings().first()
+     return (row["replica_epoch"] or epoch).strip()
+ 
+-
+-def _v2_table_has_columns(insp, table: str, required: set[str]) -> bool:
+-    if insp is None:
+-        return False
+-    try:
+-        if not insp.has_table(table):
+-            return False
+-        actual = {column["name"] for column in insp.get_columns(table)}
+-        return required.issubset(actual)
+-    except Exception:
+-        # A failed/partial schema inspection must never advertise writes.
+-        return False
+-
+-
+ def _v2_enabled_domains_for_policy(decisions, db=None) -> list[str]:
+     allowed = []
+     has_customer_access = any(
+@@ -936,8 +704,6 @@ _REGIONAL_ENTITIES = {
+     "CUSTOMER": ("customer", "mst_customers", "customer_id", "customer_name", "customers.customer_directory.add_customer"),
+     "SUPPLIER": ("supplier", "mst_suppliers", "supplier_id", "supplier_name", "suppliers.supplier_directory.create_supplier"),
+ }
+-_REGIONAL_LANGUAGES = frozenset({"ta", "hi", "ml", "te", "kn", "mr", "bn"})
+-
+ 
+ def _v2_regional_authorized(decisions, session, domain, body, function):
+     fields = body.get("fields")
+@@ -1003,22 +769,6 @@ def _v2_regional_aggregate(row):
+               "record_version", "modified_at_ms", "deleted_at_ms")
+     return {**{key: row[key] for key in fields}, "deleted": row["deleted_at_ms"] is not None}
+ 
+-
+-def _v2_validate_regional_snapshot(value):
+-    if value is None:
+-        return
+-    if not isinstance(value, str) or len(value.encode('utf-8')) > 8192:
+-        _v2_projection_required("Invalid regional name snapshot")
+-    try:
+-        names = json.loads(value)
+-    except (ValueError, TypeError):
+-        _v2_projection_required("Invalid regional name snapshot")
+-    if (not isinstance(names, dict) or not set(names).issubset(_REGIONAL_LANGUAGES)
+-            or any(not isinstance(name, str) or not 1 <= len(name) <= 180
+-                   or re.search(r"[\x00-\x1f\x7f]", name) for name in names.values())):
+-        _v2_projection_required("Invalid regional name snapshot")
+-
+-
+ def _v2_apply_regional_name(db, scope, aggregate_uid, body, base_revision, now_ms):
+     fields = body.get("fields")
+     if body.get("action") not in ("upsert", "archive") or not isinstance(fields, dict):
+@@ -1273,92 +1023,6 @@ def _v2_apply_work_items(db, scope, aggregate_uid, body_obj, base_revision, now_
+     }
+     return "APPLIED", new_rev, aggregate, before_img
+ 
+-
+-def _v2_paise_to_decimal_str(paise: int) -> str:
+-    sign = "-" if paise < 0 else ""
+-    a = abs(paise)
+-    return f"{sign}{a // 100}.{a % 100:02d}"
+-
+-
+-def _v2_decimal_to_paise(val) -> int:
+-    from decimal import Decimal
+-    if val is None:
+-        return 0
+-    return int((Decimal(str(val)) * 100).quantize(Decimal("1")))
+-
+-
+-def _v2_milli_to_decimal_str(milli: int) -> str:
+-    sign = "-" if milli < 0 else ""
+-    a = abs(milli)
+-    return f"{sign}{a // 1000}.{a % 1000:03d}"
+-
+-
+-def _v2_decimal_to_milli(val) -> int:
+-    from decimal import Decimal
+-    if val is None:
+-        return 0
+-    return int((Decimal(str(val)) * 1000).quantize(Decimal("1")))
+-
+-
+-def _v2_get_identity(db, branch_id: int, kind: str, uid: str):
+-    return db.execute(text("""
+-        SELECT tenant_id, record_uid, host_key, server_revision
+-        FROM syn_replica_identity
+-        WHERE branch_id=:bid AND entity_kind=:kind AND entity_uid=:uid
+-    """), {"bid": branch_id, "kind": kind, "uid": uid}).mappings().first()
+-
+-
+-def _v2_inventory_revision(db, scope, kind, uid, identity, host_key,
+-                           snapshot_uid, snapshot_revision):
+-    if identity is not None:
+-        return int(identity["server_revision"])
+-    if host_key is None:
+-        return None if uid.startswith("host:") else 0
+-    claimed = db.execute(text("""
+-        SELECT 1 FROM syn_replica_identity
+-        WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind=:kind AND host_key=:key
+-    """), {**scope, "kind": kind, "key": str(host_key)}).first()
+-    if claimed is not None:
+-        return None
+-    # The snapshot projects older canonical rows before an identity exists.
+-    # Their server-derived UID must accept the revision sent in that snapshot.
+-    if uid.startswith("host:"):
+-        return snapshot_revision if uid == snapshot_uid else None
+-    return 0
+-
+-
+-def _v2_upsert_identity(db, scope: dict, kind: str, uid: str, host_key: str, new_rev: int, now_ms: int, existing):
+-    from uuid import uuid4
+-    if existing is None:
+-        db.execute(text("""
+-            INSERT INTO syn_replica_identity
+-            (tenant_id, branch_id, record_uid, entity_kind, entity_uid, host_key,
+-             server_revision, record_version, modified_at_ms)
+-            VALUES (:tid, :bid, :ruid, :kind, :uid, :hkey, :srev, 1, :now)
+-        """), {
+-            **scope, "ruid": str(uuid4()), "kind": kind, "uid": uid,
+-            "hkey": host_key, "srev": new_rev, "now": now_ms,
+-        })
+-    else:
+-        db.execute(text("""
+-            UPDATE syn_replica_identity
+-            SET host_key=:hkey, server_revision=:srev,
+-                record_version=record_version+1, modified_at_ms=:now
+-            WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind=:kind AND entity_uid=:uid
+-        """), {
+-            "tid": scope["tid"], "bid": scope["bid"], "kind": kind, "uid": uid,
+-            "hkey": host_key, "srev": new_rev, "now": now_ms,
+-        })
+-
+-
+-def _v2_table_cols(db, table_name: str) -> set[str]:
+-    from sqlalchemy import inspect as sa_inspect
+-    try:
+-        return {c["name"] for c in sa_inspect(db).get_columns(table_name)}
+-    except Exception:
+-        return set()
+-
+-
+ def _v2_authorize_inventory_command(decisions, session: dict, agg_kind: str, fn_key: str) -> bool:
+     """Fail-closed authorization for Inventory v2 commands."""
+     role = str(session.get("role_code") or "").strip().lower()
+@@ -2361,13 +2025,6 @@ def _v2_authorize_module_command(decisions, session, agg_kind: str, fn_key: str)
+     # Legacy catalog fallback when canonical 3-part keys haven't been seeded yet.
+     return bool(session and session.get("user_id"))
+ 
+-
+-
+-def _v2_projection_required(message="Complete canonical business data is required"):
+-    # A repairable contract hold must not become an immutable REJECTED receipt.
+-    raise ApiError(409, "SYNC_V2_CANONICAL_PROJECTION_REQUIRED", message)
+-
+-
+ def _v2_supplier_projection(uid, row, now_ms):
+     return {
+         "table": "mst_parties", "uid_col": "party_uid", "uid_val": uid,
+diff --git a/app/modules/sync/shared/__init__.py b/app/modules/sync/shared/__init__.py
+new file mode 100644
+index 0000000..6aa1c35
+--- /dev/null
++++ b/app/modules/sync/shared/__init__.py
+@@ -0,0 +1 @@
++"""Shared low-level sync primitives, SQL constants, and identity helpers."""
+diff --git a/app/modules/sync/shared/identity.py b/app/modules/sync/shared/identity.py
+new file mode 100644
+index 0000000..ddee15c
+--- /dev/null
++++ b/app/modules/sync/shared/identity.py
+@@ -0,0 +1,104 @@
++"""Shared v2 replica identity, schema introspection, and regional snapshot validation helpers."""
++from __future__ import annotations
++
++import json
++import re
++
++from sqlalchemy import text
++
++from app.core.errors import ApiError
++
++
++def _v2_table_has_columns(insp, table: str, required: set[str]) -> bool:
++    if insp is None:
++        return False
++    try:
++        if not insp.has_table(table):
++            return False
++        actual = {column["name"] for column in insp.get_columns(table)}
++        return required.issubset(actual)
++    except Exception:
++        # A failed/partial schema inspection must never advertise writes.
++        return False
++
++
++_REGIONAL_LANGUAGES = frozenset({"ta", "hi", "ml", "te", "kn", "mr", "bn"})
++
++
++def _v2_projection_required(message="Complete canonical business data is required"):
++    # A repairable contract hold must not become an immutable REJECTED receipt.
++    raise ApiError(409, "SYNC_V2_CANONICAL_PROJECTION_REQUIRED", message)
++
++
++def _v2_validate_regional_snapshot(value):
++    if value is None:
++        return
++    if not isinstance(value, str) or len(value.encode('utf-8')) > 8192:
++        _v2_projection_required("Invalid regional name snapshot")
++    try:
++        names = json.loads(value)
++    except (ValueError, TypeError):
++        _v2_projection_required("Invalid regional name snapshot")
++    if (not isinstance(names, dict) or not set(names).issubset(_REGIONAL_LANGUAGES)
++            or any(not isinstance(name, str) or not 1 <= len(name) <= 180
++                   or re.search(r"[\x00-\x1f\x7f]", name) for name in names.values())):
++        _v2_projection_required("Invalid regional name snapshot")
++
++
++def _v2_get_identity(db, branch_id: int, kind: str, uid: str):
++    return db.execute(text("""
++        SELECT tenant_id, record_uid, host_key, server_revision
++        FROM syn_replica_identity
++        WHERE branch_id=:bid AND entity_kind=:kind AND entity_uid=:uid
++    """), {"bid": branch_id, "kind": kind, "uid": uid}).mappings().first()
++
++
++def _v2_inventory_revision(db, scope, kind, uid, identity, host_key,
++                           snapshot_uid, snapshot_revision):
++    if identity is not None:
++        return int(identity["server_revision"])
++    if host_key is None:
++        return None if uid.startswith("host:") else 0
++    claimed = db.execute(text("""
++        SELECT 1 FROM syn_replica_identity
++        WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind=:kind AND host_key=:key
++    """), {**scope, "kind": kind, "key": str(host_key)}).first()
++    if claimed is not None:
++        return None
++    # The snapshot projects older canonical rows before an identity exists.
++    # Their server-derived UID must accept the revision sent in that snapshot.
++    if uid.startswith("host:"):
++        return snapshot_revision if uid == snapshot_uid else None
++    return 0
++
++
++def _v2_upsert_identity(db, scope: dict, kind: str, uid: str, host_key: str, new_rev: int, now_ms: int, existing):
++    from uuid import uuid4
++    if existing is None:
++        db.execute(text("""
++            INSERT INTO syn_replica_identity
++            (tenant_id, branch_id, record_uid, entity_kind, entity_uid, host_key,
++             server_revision, record_version, modified_at_ms)
++            VALUES (:tid, :bid, :ruid, :kind, :uid, :hkey, :srev, 1, :now)
++        """), {
++            **scope, "ruid": str(uuid4()), "kind": kind, "uid": uid,
++            "hkey": host_key, "srev": new_rev, "now": now_ms,
++        })
++    else:
++        db.execute(text("""
++            UPDATE syn_replica_identity
++            SET host_key=:hkey, server_revision=:srev,
++                record_version=record_version+1, modified_at_ms=:now
++            WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind=:kind AND entity_uid=:uid
++        """), {
++            "tid": scope["tid"], "bid": scope["bid"], "kind": kind, "uid": uid,
++            "hkey": host_key, "srev": new_rev, "now": now_ms,
++        })
++
++
++def _v2_table_cols(db, table_name: str) -> set[str]:
++    from sqlalchemy import inspect as sa_inspect
++    try:
++        return {c["name"] for c in sa_inspect(db).get_columns(table_name)}
++    except Exception:
++        return set()
+diff --git a/app/modules/sync/shared/primitives.py b/app/modules/sync/shared/primitives.py
+new file mode 100644
+index 0000000..7065313
+--- /dev/null
++++ b/app/modules/sync/shared/primitives.py
+@@ -0,0 +1,204 @@
++"""Shared SQL constants, scope/validation primitives, decimal helpers, and dynamic engine/branch hooks."""
++from __future__ import annotations
++
++import re
++import sys
++from uuid import UUID
++
++from sqlalchemy import text
++
++from app.core import pilot
++from app.core.database import get_engine
++from app.core.errors import ApiError
++
++
++def resolve_engine():
++    """Dynamically resolve app.modules.sync.service.get_engine to preserve monkeypatch compatibility."""
++    svc = sys.modules.get("app.modules.sync.service")
++    fn = getattr(svc, "get_engine", None) if svc is not None else None
++    return fn() if callable(fn) else get_engine()
++
++
++def resolve_branch(conn, scope, *, lock=False, engine=None):
++    """Dynamically resolve app.modules.sync.service._branch to preserve monkeypatch compatibility."""
++    svc = sys.modules.get("app.modules.sync.service")
++    fn = getattr(svc, "_branch", None) if svc is not None else None
++    if callable(fn) and fn is not _branch:
++        return fn(conn, scope, lock=lock, engine=engine)
++    return _branch(conn, scope, lock=lock, engine=engine)
++
++
++DEFAULT_LIMIT = 50
++MAX_LIMIT = 100
++MAX_PROBE_LENGTH = 80
++
++BRANCH_SQL = text("""
++SELECT t.tenant_id,t.branch_id,t.tenant_name,t.branch_name,t.sync_revision,
++       t.tenant_status,t.branch_status
++FROM org_tenants t
++WHERE t.tenant_id=:tid AND t.branch_id=:bid
++  AND t.tenant_status='active' AND t.branch_status='active'
++""")
++
++SCOPE_SQL = text("""
++SELECT t.tenant_id,t.branch_id,t.tenant_name,t.branch_name,t.sync_revision,
++       p.plan_code
++FROM org_tenants t
++JOIN org_devices d ON d.device_id=:did AND d.branch_id=t.branch_id AND d.tenant_id=t.tenant_id
++JOIN org_licenses l ON l.license_id=d.license_id AND l.branch_id=t.branch_id AND l.tenant_id=t.tenant_id
++JOIN org_plans p ON p.plan_id=l.plan_id
++WHERE t.tenant_id=:tid AND t.branch_id=:bid
++  AND t.tenant_status='active' AND t.branch_status='active'
++  AND l.status='active'
++""")
++
++CATALOG_SQL = text("""
++SELECT bp.product_id,p.product_code,p.product_name,p.product_type,
++       p.track_stock,p.barcode,p.category_id,c.category_name,
++       p.unit_id,u.unit_symbol,u.quantity_decimals,
++       bp.selling_price,bp.is_available,bp.is_visible_online,
++       bp.record_version
++FROM mst_branch_products bp
++JOIN mst_products p ON p.product_id=bp.product_id
++JOIN mst_categories c ON c.category_id=p.category_id
++JOIN mst_units u ON u.unit_id=p.unit_id
++WHERE bp.tenant_id=:tid AND bp.branch_id=:bid
++  AND bp.product_id>:after_id
++  AND p.status='active' AND c.status='active' AND u.status='active'
++ORDER BY bp.product_id
++LIMIT :limit
++""")
++
++CHANGE_SQL = text("""
++SELECT change_seq,entity_type,entity_key,record_version,change_kind,
++       origin_operation_id
++FROM ops_sync_changes
++WHERE tenant_id=:tid AND branch_id=:bid AND change_seq>:cursor
++ORDER BY change_seq LIMIT :limit
++""")
++
++OPERATION_SQL = text("""
++SELECT operation_id,device_id,request_sha256,process_status,result_code,
++       result_entity_key,last_change_seq
++FROM ops_sync_operations
++WHERE tenant_id=:tid AND branch_id=:bid AND operation_id=:opid
++""")
++
++INSERT_RECEIPT_SQL = text("""
++INSERT INTO ops_sync_operations
++(tenant_id,branch_id,device_id,user_id,operation_id,local_sequence,
++ request_sha256,entity_type,entity_key,operation_kind,process_status,
++ result_code,result_entity_key,last_change_seq)
++VALUES
++(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,'sync_probe',:entity_key,
++ 'update','applied','PROBE_ACCEPTED',:entity_key,:seq)
++""")
++
++SEQUENCE_SQL = text("""
++SELECT operation_id FROM ops_sync_operations
++WHERE device_id=:did AND local_sequence=:local_seq
++""")
++
++INSERT_CHANGE_SQL = text("""
++INSERT INTO ops_sync_changes
++(tenant_id,branch_id,change_seq,entity_type,entity_key,
++ record_version,change_kind,origin_operation_id)
++VALUES (:tid,:bid,:seq,'sync_probe',:entity_key,1,'upsert',:opid)
++""")
++
++def _active(session=None):
++    return pilot.enabled("KALLAH_SYNC_PHASE0_ENABLED", session, "inventory.view")
++
++
++def _enabled(session):
++    if not _active(session):
++        raise ApiError(503, "SYNC_DISABLED", "Phase-0 sync is not enabled for this device")
++
++
++def _actor(session: dict, *, write: bool = False, require_enabled: bool = True) -> dict:
++    if require_enabled:
++        _enabled(session)
++    if not isinstance(session, dict):
++        raise ApiError(401, "AUTH_REQUIRED", "Authentication required")
++    for key in ("tenant_id", "branch_id", "device_id", "user_id"):
++        v = session.get(key)
++        if type(v) is not int or v <= 0:
++            raise ApiError(401, "INVALID_SESSION", "Invalid device scope")
++    # Until a signed effective permission snapshot is approved, expose this
++    # Phase-0-only diagnostic transport to the owner, never staff.
++    if session.get("role_code") != "owner":
++        raise ApiError(403, "NOT_ALLOWED", "Owner authorization required")
++    return {
++        "tid": session["tenant_id"], "bid": session["branch_id"],
++        "did": session["device_id"], "uid": session["user_id"],
++    }
++
++def _positive(value, field, *, allow_zero=False, default=None, maximum=None):
++    if value is None:
++        if default is not None:
++            return default
++        raise ApiError(400, "INVALID_INPUT", f"{field} is required")
++    try:
++        # Reject bools, floats, negative values, scientific notation.
++        s = str(value)
++        if not re.fullmatch(r"0|[1-9][0-9]{0,17}", s):
++            raise ValueError()
++        n = int(s)
++    except (TypeError, ValueError):
++        raise ApiError(400, "INVALID_INPUT", f"Invalid {field}")
++    if (n < 0 if allow_zero else n <= 0) or (maximum is not None and n > maximum):
++        raise ApiError(400, "INVALID_INPUT", f"Invalid {field}")
++    return n
++
++def _uuid(value):
++    try:
++        normalized = str(UUID(str(value)))
++        if len(str(value)) != 36:
++            raise ValueError()
++        return normalized
++    except (ValueError, TypeError, AttributeError):
++        raise ApiError(400, "INVALID_OPERATION", "Invalid operation ID")
++
++def _row(conn, query, args):
++    return conn.execute(query, args).mappings().first()
++
++def _lock_clause(engine):
++    # SQLite is only used for deterministic unit tests. It has no MySQL row
++    # locks, so those tests are NOT concurrency/prod-DB proof.
++    return "" if engine.dialect.name == "sqlite" else " FOR UPDATE"
++
++def _branch(conn, scope, *, lock=False, engine=None):
++    query = BRANCH_SQL if not lock else text(str(BRANCH_SQL) + _lock_clause(engine))
++    row = _row(conn, query, scope)
++    if row is None:
++        raise ApiError(403, "BRANCH_REVOKED", "Branch is unavailable")
++    return row
++
++
++MAX_SNAPSHOT_PRODUCTS = 10000
++
++
++def _v2_paise_to_decimal_str(paise: int) -> str:
++    sign = "-" if paise < 0 else ""
++    a = abs(paise)
++    return f"{sign}{a // 100}.{a % 100:02d}"
++
++
++def _v2_decimal_to_paise(val) -> int:
++    from decimal import Decimal
++    if val is None:
++        return 0
++    return int((Decimal(str(val)) * 100).quantize(Decimal("1")))
++
++
++def _v2_milli_to_decimal_str(milli: int) -> str:
++    sign = "-" if milli < 0 else ""
++    a = abs(milli)
++    return f"{sign}{a // 1000}.{a % 1000:03d}"
++
++
++def _v2_decimal_to_milli(val) -> int:
++    from decimal import Decimal
++    if val is None:
++        return 0
++    return int((Decimal(str(val)) * 1000).quantize(Decimal("1")))
+diff --git a/app/modules/sync/v2/__init__.py b/app/modules/sync/v2/__init__.py
+new file mode 100644
+index 0000000..82b2a08
+--- /dev/null
++++ b/app/modules/sync/v2/__init__.py
+@@ -0,0 +1 @@
++"""Sync v2 protocol constants, context guards, and transport endpoints."""
+diff --git a/app/modules/sync/v2/constants.py b/app/modules/sync/v2/constants.py
+new file mode 100644
+index 0000000..bf4c87b
+--- /dev/null
++++ b/app/modules/sync/v2/constants.py
+@@ -0,0 +1,128 @@
++"""Sync v2 protocol version, domain registries, and validation patterns."""
++from __future__ import annotations
++
++import re
++
++
++V2_CONTRACT_VERSION = 2
++V2_SCHEMA_MIN = 7
++V2_SCHEMA_MAX = 11
++V2_FILTER_VERSION = 1
++V2_MAX_COMMANDS = 20
++V2_MAX_CHANGES = 50
++V2_MAX_SNAPSHOT_ITEMS = 5000
++
++# Only validated, domain-owned adapters are enabled.
++V2_INVENTORY_DOMAINS = frozenset({
++    "inv_unit",
++    "inv_category",
++    "inv_product",
++    "inv_branch_item",
++    "inv_stock_movement",
++    "inv_unit_conversion",
++    "inv_stock_reservation",
++    "inv_stock_cost",
++})
++V2_MODULE_DOMAINS = frozenset({
++    "supplier",
++    "supplier_catalog",
++    "crm_group",
++    "crm_engagement",
++    "sales_document",
++    "order_document",
++    "purchase_document",
++    "return_document",
++    "cash_register",
++    "credit_obligation",
++    "expense_entry",
++    "staff_hr",
++    "branch_ops",
++    "asset_ops",
++    "report_def",
++})
++V2_ENABLED_DOMAINS = (
++    frozenset({"customer", "branch_settings", "work_items"})
++    | V2_INVENTORY_DOMAINS
++    | V2_MODULE_DOMAINS
++)
++V2_PAGE_DOMAINS = {
++    "customers": frozenset({"customer", "crm_group", "crm_engagement", "credit_obligation"}),
++    "people": frozenset({"customer", "supplier", "staff_hr"}),
++    "suppliers": frozenset({"supplier", "supplier_catalog", "purchase_document", "credit_obligation"}),
++    "sales": frozenset({
++        "customer", "branch_settings", "sales_document", "cash_register",
++        "credit_obligation", "inv_unit", "inv_category",
++        "inv_product", "inv_branch_item", "inv_stock_movement",
++        "inv_stock_reservation",
++    }),
++    "orders": frozenset({
++        "customer", "branch_settings", "order_document", "inv_unit", "inv_category",
++        "inv_product", "inv_branch_item", "inv_stock_movement", "inv_stock_reservation",
++    }),
++    "purchase": frozenset({
++        "supplier", "supplier_catalog", "purchase_document",
++        "branch_settings", "work_items", "inv_unit", "inv_category",
++        "inv_product", "inv_branch_item", "inv_stock_movement",
++        "inv_unit_conversion", "inv_stock_cost",
++    }),
++    "returns": frozenset({
++        "customer", "supplier", "return_document", "sales_document", "cash_register",
++        "branch_settings", "work_items", "inv_unit", "inv_category", "inv_product",
++        "inv_branch_item", "inv_stock_movement", "inv_stock_reservation",
++        "inv_stock_cost",
++    }),
++    "cash": frozenset({
++        "cash_register", "sales_document", "expense_entry", "credit_obligation", "branch_settings",
++    }),
++    "credit": frozenset({
++        "customer", "supplier", "credit_obligation", "cash_register", "sales_document",
++    }),
++    "credit_dues": frozenset({
++        "customer", "supplier", "credit_obligation", "cash_register", "sales_document",
++    }),
++    "expenses": frozenset({
++        "expense_entry", "cash_register", "work_items", "branch_settings",
++    }),
++    "employees": frozenset({
++        "staff_hr", "work_items", "branch_settings",
++    }),
++    "branches": frozenset({
++        "branch_ops", "branch_settings", "work_items", "inv_stock_movement",
++    }),
++    "assets": frozenset({
++        "asset_ops", "work_items", "branch_settings",
++    }),
++    "reports": frozenset({
++        "report_def", "sales_document", "purchase_document", "expense_entry",
++        "cash_register", "credit_obligation", "inv_product", "inv_branch_item",
++        "inv_stock_movement", "inv_stock_cost",
++    }),
++    "dashboard": frozenset({
++        "customer", "supplier", "sales_document", "order_document", "purchase_document",
++        "cash_register", "credit_obligation", "expense_entry",
++        "branch_settings", "work_items", "inv_unit", "inv_category", "inv_product",
++        "inv_branch_item", "inv_stock_movement", "inv_stock_cost",
++    }),
++    "administration": frozenset({"branch_settings", "work_items"}),
++    "inventory": V2_INVENTORY_DOMAINS | frozenset({"work_items", "branch_settings"}),
++}
++# One polymorphic table, with parent-owned read filters to avoid exposing
++# customer/supplier names to devices that only have inventory access.
++V2_REGIONAL_NAME_PARENTS = {
++    "regional_name_product": "inv_product",
++    "regional_name_category": "inv_category",
++    "regional_name_customer": "customer",
++    "regional_name_supplier": "supplier",
++}
++V2_REGIONAL_NAME_DOMAINS = frozenset(V2_REGIONAL_NAME_PARENTS)
++V2_ENABLED_DOMAINS = V2_ENABLED_DOMAINS | V2_REGIONAL_NAME_DOMAINS
++V2_PAGE_DOMAINS["administration"] = V2_PAGE_DOMAINS["administration"] | {
++    "inv_unit", "inv_category", "inv_product", "customer", "supplier",
++}
++V2_PAGE_DOMAINS = {
++    page: kinds | {name for name, parent in V2_REGIONAL_NAME_PARENTS.items() if parent in kinds}
++    for page, kinds in V2_PAGE_DOMAINS.items()
++}
++
++V2_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
++V2_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
