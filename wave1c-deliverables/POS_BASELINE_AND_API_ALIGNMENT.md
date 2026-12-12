@@ -1,9 +1,9 @@
-# Wave 1C Baseline Alignment — POS `Dev_v01@478b1aa` & Approved API `Dev_v01@707f5a6`
+# Wave 1C Baseline Alignment — POS `Dev_v01@478b1aa` & Approved API `Dev_v01@707f5a6` (Revision 2)
 
 > **Strict Read-Only & Pre-Execution Governance Notice:**
 > - Original repositories (`App_Kallah_POS` and `App_api.kallah.in`) were inspected strictly read-only. Zero commits, pushes, merges, or deployments have been made.
 > - `wave0-deliverables/`, `wave1a-deliverables/`, and `wave1b-deliverables/` are 100% preserved untouched.
-> - **Zero Wave 1C structural implementation code has been written yet.** Execution begins only after independent review (>95%) and explicit owner approval of `WAVE1C_CHANGE_MANIFEST.md`.
+> - **Zero Wave 1C structural implementation code has been written yet.** Execution begins only after independent review (>95%) and explicit owner approval of `WAVE1C_CHANGE_MANIFEST.md` (Revision 2).
 
 ---
 
@@ -45,9 +45,9 @@ Wave 1C aligns POS HTTP transports directly with the approved Wave 1A + Hardenin
 
 | Header / Field | Direction | Format / Values | Existing Auth/HMAC Impact |
 |---|---|---|---|
-| `X-Kallah-Trace-Id` | POS -> API (request) & API -> POS (response) | `^[A-Za-z0-9_.:-]{8,64}$` (POS mints `tr-pos-<24_hex>`, 31 chars, zero PII/secrets) | **None.** `HttpBusinessReplica.installationProof` signs only `method`, `uri`, and `body` SHA-256 (`X-Kallah-Installation`, `X-Kallah-Timestamp`, `X-Kallah-Body-Sha256`). |
+| `X-Kallah-Trace-Id` | POS -> API (request) & API -> POS (response) | `^[A-Za-z0-9_.:-]{8,64}$` — **Deterministic from first creation:** for outbox commands, `tr-pos-<sha256(canonicalScope + record_uid)[0:24]>` (31 chars, zero PII/secrets, identical across restarts, retries, and ring-buffer evictions) | **None.** `HttpBusinessReplica.installationProof` signs only `method`, `uri`, and `body` SHA-256 (`X-Kallah-Installation`, `X-Kallah-Timestamp`, `X-Kallah-Body-Sha256`). |
 | `X-Request-Id` | API -> POS (response) | Flask server request correlation ID | Read-only capture on response; stored alongside `trace_id` in local trace store. |
-| `X-Kallah-Trace-Dropped` | API -> POS (response, optional) | Non-negative integer string | Captured so Sync Inspector flags API-side dropped telemetry explicitly (`API_TELEMETRY_DEGRADED`). |
+| `X-Kallah-Trace-Dropped` | API -> POS (response, optional) | Non-negative integer string | Captured so Sync Inspector flags API-side dropped telemetry explicitly (`degraded_api` / `degraded_both`). |
 | `X-Kallah-Trace-Degraded` | API -> POS (response, optional) | Comma-separated enum: `QUEUE_OVERFLOW`, `SINK_FAILURE`, `EVENT_TRUNCATED`, `ENQUEUE_ERROR`, `MISSING_EVENTS` | Captured so Sync Inspector NEVER represents degraded API telemetry as verified complete. |
 | `X-Kallah-Env` | POS -> API (request, existing) | `dev` / `tst` / `prd` (from `AppEnvironment.sessionHeaders`) | **Preserved untouched.** Zero cross-environment fallback. |
 | `X-Kallah-Regional-Names` | POS -> API (request, existing) | `'1'` on `/api/v1/sync/v2/*` | **Preserved untouched.** |
@@ -56,30 +56,30 @@ Wave 1C aligns POS HTTP transports directly with the approved Wave 1A + Hardenin
 
 ## 4. Actual Existing POS Sync Architecture Inventory (Measured at `478b1aa`)
 
-This table records the **actual current codebase** strictly separated from the proposed Wave 1C target architecture:
+This table documents the **actual current codebase** strictly separated from the proposed Wave 1C target architecture, including exact cross-class private symbol boundaries audited directly in Dart source:
 
-| Existing File | Lines | Primary Declarations | External Callers (`lib` / `test`) | Current Endpoints / Responsibility |
+| Existing File | Lines | Primary Declarations & Verified Internal Couplings | External Callers (`lib` / `test`) | Current Endpoints / Responsibility |
 |---|---:|---|---:|---|
-| `lib/core/common/sync/business_transaction/business_transaction_engine.dart` | **5,262** | 16 top-level types (`BusinessReplica`, `ReplicaHold`, `SnapshotRecovery`, `VerifiedSnapshot`, `HttpBusinessReplica`, `LocalBusinessCommand`, `BusinessTransactionEngine`, `CustomerDomainAdapter`, `BranchSettingsDomainAdapter`, `WorkItemsDomainAdapter`, `CustomerUpsertCommand`, `InventoryDomainAdapter`, `InventoryBusinessCommand`, `_FinancialWriteCapture`, `ModuleDomainAdapter`, typedefs) | `7` / `6` | **Monolith:** v2 HTTP transport (7 `/api/v1/sync/v2/*` endpoints), outbox commit/drain, peer pull/apply, snapshot recovery, record-check/report-issue, and all domain/financial adapters |
-| `lib/core/common/sync/system_sync/system_sync_engine.dart` | **1,117** | `SystemNotice`, `SystemSyncEngine`, plus 2 UI widgets (`SystemSyncLoadingLine`, `SystemNoticeBar`) mixed into engine file | `7` / `2` | `GET /api/v1/devices/system-sync`, `GET /api/v1/app-updates/latest`, R2 binary download + SHA-256 verify, notice bar UI |
-| `lib/core/common/sync/sync_policy.dart` | **1,024** | `TableClass`, `TablePolicy`, `SyncPolicy`, `KallahCrypto`, `SignedEnvelopeVerifier`, `VerifiedWriteLease`, `WriteLeaseAuthority` | `18` / `4` | Table classification, crypto primitives, signed envelope verification, offline write leases |
+| `lib/core/common/sync/business_transaction/business_transaction_engine.dart` | **5,262** | 16 top-level types. Verified Dart internal couplings:<br>• `HttpBusinessReplica` (L547, L556) references `BusinessTransactionEngine.maxChanges`<br>• `CustomerUpsertCommand` (L2152) calls `CustomerDomainAdapter._upsertParty`<br>• `InventoryBusinessCommand` (L3146) instantiates `_FinancialWriteCapture`<br>• `_FinancialWriteCapture` (L3262–L3338) reads `ModuleDomainAdapter._operationalTables`, `_relationshipTables`, `_uidColumn`<br>• `commitInTransaction` called directly from `data_import_service.dart` (5 sites) & `ControllingEngine.commitInTransaction` | `7` / `6` | **Monolith:** v2 HTTP transport (7 `/api/v1/sync/v2/*` endpoints), outbox commit/drain, peer pull/apply, snapshot recovery, record-check/report-issue, and all domain/financial adapters |
+| `lib/core/common/sync/system_sync/system_sync_engine.dart` | **1,117** | `SystemNotice`, `SystemSyncEngine`, plus UI widgets `SystemSyncLoadingLine`, `SystemNoticeBar` (L937–L1117). Verified coupling: both `SystemSyncEngine` and `SystemNoticeBar` depend on `SystemNotice`. | `7` / `2` | `GET /api/v1/devices/system-sync`, `GET /api/v1/app-updates/latest`, R2 binary download + SHA-256 verify, notice bar UI |
+| `lib/core/common/sync/sync_policy.dart` | **1,024** | `TableClass`, `TablePolicy`, `SyncPolicy`, `KallahCrypto`, `SignedEnvelopeVerifier`, `VerifiedWriteLease`, `WriteLeaseAuthority` (0 cross-class private refs) | `18` / `4` | Table classification, crypto primitives, signed envelope verification, offline write leases |
 | `lib/core/common/controlling/controlling_engine.dart` | **843** | `SyncChannel`, `ControllingEngine` | **`47`** / `2` | Central multi-channel coordinator (`system`, `outbox`, `page`, `recovery`, `commands`, `health`, media cycle, `syncRecord`, `reportRecordSyncIssue`) |
 | `lib/core/common/sync/infrastructure/infrastructure_engine.dart` | **327** | `InstallationProof`, `BackendTransport`, `BackendHttpError`, `ApiReadiness`, `InfrastructureEngine` | `7` / `3` | Bounded HTTPS JSON transport (auth bearer, `X-Kallah-Env`, 401 single-refresh retry), `/api/v1/sync[/v2]/capabilities` |
-| `lib/core/common/image_process/media_sync_service.dart` | **528** | `MediaSyncSummary`, `MediaSyncService` | `2` / `1` | `/api/v1/media/{upload-url,manifest,download-url,catalog/search}` + R2 presigned PUT/GET |
-| `lib/core/common/voice_model/voice_model_store.dart` | **885** | 8 classes incl. `VoiceR2SyncSummary`, `VoiceModelStore` | `2` / `1` | `/api/v1/voice-models/{upload-url,latest}` + R2 presigned PUT/GET |
+| `lib/core/common/image_process/media_sync_service.dart` | **528** | `MediaSyncSummary`, `MediaSyncService` (process-wide singleton `MediaSyncService.instance` with `attachSessionProvider` / `detachSessionProvider` lifecycle!) | `2` / `1` | `POST /api/v1/media/upload-url`, R2 PUT, `POST` & `GET /api/v1/media/manifest`, `POST /api/v1/media/download-url`, R2 GET, `GET /api/v1/media/catalog/search` |
+| `lib/core/common/voice_model/voice_model_store.dart` | **885** | 8 classes incl. `VoiceR2SyncSummary`, `VoiceModelStore` (`pullLatestFromR2` currently decodes JSON without SHA-256/byte-size verification!) | `2` / `1` | `POST /api/v1/voice-models/upload-url`, R2 PUT, `GET /api/v1/voice-models/latest`, R2 GET + local JSON model file commit |
 | `lib/core/common/device_data_access/device_data_request_engine.dart` | **310** | `DeviceCommandChannel`, `HttpDeviceCommandChannel`, `DeviceDataRequestEngine` | `2` / `1` | `GET /api/v1/devices/commands`, `POST /api/v1/devices/commands/<uid>/result` via `BackendTransport` |
 | `lib/features/administration/backup_sync_page.dart` | **963** | `BackupSyncPage`, `_BackupSyncPageState` | `1` / `1` | Encrypted local backups, safe restore preview, Business Sync Queue & Checkpoints, Retry Sync, Sync Conflict Review |
-| `lib/core/database/app_database.dart` & `database_tables.dart` | 1,937 + 1,951 | `AppDatabase`, `DatabaseTables` (SQLCipher 32-byte `PRAGMA key`, `syn_replica_identity`, `syn_replica_checkpoints`, `syn_replica_commands`, `sys_policy_leases`) | App-wide | **READ-ONLY / UNTOUCHED IN WAVE 1C** |
+| `lib/core/database/app_database.dart` & `database_tables.dart` | 1,937 + 1,951 | `AppDatabase` (32-byte SQLCipher `PRAGMA key`, `transaction<T>` wrapper), `DatabaseTables` (`syn_replica_identity`, `syn_replica_checkpoints`, `syn_replica_commands`, `sys_policy_leases`) | App-wide | **READ-ONLY / UNTOUCHED IN WAVE 1C** |
 | `lib/core/config/app_environment.dart` | 290 | `KallahDbEnv`, `AppEnvironment` | App-wide | **READ-ONLY / UNTOUCHED IN WAVE 1C** (DEV/TST/PRD strict routing & Windows/Android directory isolation) |
 
 ---
 
-## 5. Owner Read-Only PowerShell Baseline Commands (Pending Execution)
+## 5. Owner Read-Only PowerShell Baseline & Sub-Step Gate Commands (Pending Execution)
 
-> **Verification Status:** **PENDING OWNER EXECUTION** (Flutter SDK is not installed in this isolated workspace; unexecuted Flutter tests are never marked as passed. Full real-device and live DEV verification occurs in Wave 1E.)
+> **Verification Status:** **PENDING OWNER EXECUTION** (Flutter SDK is not installed in this isolated workspace; pending Flutter checks are NEVER treated as passed. During Wave 1C execution, each sub-step `1C-1` through `1C-5` will STOP after generating its patch and evidence for owner `flutter analyze` + `flutter test` verification before advancing. Full live DEV and real-device verification occurs in Wave 1E.)
 
 ```powershell
-# Run on a clean, read-only checkout of App_Kallah_POS @ Dev_v01 (478b1aaf15f9721fcd317c913f7e3fa8c35360bc)
+# Baseline check on clean, read-only App_Kallah_POS @ Dev_v01 (478b1aaf15f9721fcd317c913f7e3fa8c35360bc)
 git rev-parse HEAD
 git status --short
 flutter --version

@@ -1,92 +1,127 @@
-# Wave 1C Technical Specification — Persistent Trace Correlation & Six-Checkpoint In-App Sync Inspector
+# Wave 1C Technical Specification — Persistent Trace Correlation & Six-Checkpoint In-App Sync Inspector (Revision 2)
 
-> **Scope:** Design specification for Wave 1C (`App_Kallah_POS` `Dev_v01@478b1aa` aligned with approved `App_api.kallah.in` `Dev_v01@707f5a6` + Wave 1A + Hardening + Wave 1B). **No implementation code has been written yet — awaiting Change Manifest approval.**
+> **Scope:** Revised technical specification for Wave 1C (`App_Kallah_POS` `Dev_v01@478b1aa` aligned with approved `App_api.kallah.in` `Dev_v01@707f5a6` + Wave 1A + Hardening + Wave 1B). **No implementation code has been written yet — awaiting Revision 2 Change Manifest approval.**
 
 ---
 
-## 1. Six Independent Traceable Checkpoints
+## 1. Six Independent Traceable Checkpoints & `NOT_APPLICABLE` States
 
-Every sync operation is tracked across **six distinct, non-conflated checkpoints**. Reaching an earlier checkpoint NEVER implies a later checkpoint succeeded:
+Every tracked sync operation exposes all **six checkpoints** explicitly using `SyncCheckpointStatus`:
+- `notApplicable` (`NOT_APPLICABLE`) — Checkpoint does not apply to this operation type (e.g., CP5 for non-R2 Business v2 commands; CP1/CP2 for pull-only operations; CP4 for read-only `GET` polls).
+- `pending` — Expected next stage not yet reached (e.g., offline outbox waiting for network connectivity).
+- `inProgress` — Currently executing (e.g., HTTP request in flight or R2 transfer streaming).
+- `partial` — Intermediate sub-stage reached only (e.g., `presign_issued`, `upload_accepted`, `api_pull_received`, `download_parsed_unhashed`); **NEVER displayed as verified end-to-end success!**
+- `verified` — Stage completion cryptographically/transactionally confirmed.
+- `failed` — Stage explicitly failed or rolled back (`reason_code` recorded).
 
-| # | Checkpoint ID (`SyncCheckpoint`) | Trigger Point (Exact POS/API Boundary) | Explicit Distinction Enforced |
+| # | Checkpoint ID (`SyncCheckpoint`) | Exact Sub-Stages (`SyncCheckpointSubStage`) | Exact Trigger & Strict Non-Conflation Rule |
 |---|---|---|---|
-| **1** | `local_save` | Immediately **after** local SQLCipher business write commits (never inside the SQLCipher lock) | Proves local offline-first persistence succeeded; works 100% offline without internet. |
-| **2** | `outbox_queued` | Immediately **after** `syn_replica_commands` row is persisted (`state='PENDING'`, `record_uid`, `local_seq`, `base_revision`) | Distinct from `local_save`; correlates `operation_id` (`record_uid`) <-> `trace_id` across offline intervals and app restarts. |
-| **3** | `api_transport` | POS `BackendTransport` / `SystemSyncEngine` / `MediaSyncService` / `VoiceModelStore` sends request with `X-Kallah-Trace-Id` and receives HTTP status + `X-Request-Id` + `X-Kallah-Trace-Dropped` + `X-Kallah-Trace-Degraded` | Proves HTTP round-trip only; explicitly captures network timeouts, 401 token-refresh retries, 409 holds, 410 snapshot resets, and API-side degraded telemetry headers. |
-| **4** | `server_db_commit` | Confirmed only when the API returns a verified committed receipt/acknowledgement (`status='APPLIED'` / `duplicate_applied` / committed `change_seq` / `manifest` persisted / `report_id` stored) | Distinct from HTTP `200` on `api_transport` (e.g., partial batch rejection, `CONFLICT`, or `RETRYABLE` in `v2_commands` is NEVER marked `server_db_commit = verified`!). Correlates with API Wave 1A `db_transaction` commit logs via `trace_id` + `operation_id`. |
-| **5** | `r2_transfer` | Media Sync (`media_sync_service.dart`), Voice Model Sync (`voice_model_store.dart`), and App Updates (`system_sync_engine.dart`) | **Two explicit sub-stages enforced:**<br>• `presign_issued` (API returned presigned URL only — NEVER sufficient for success!)<br>• `object_verified` (actual R2 PUT/GET completed with HTTP `2xx` + byte-length / SHA-256 integrity check passed). |
-| **6** | `peer_pull_commit` | Receiving device pulls changes (`v2_changes` / `v2_snapshot` / `system-sync` / `media/manifest` / `voice-models/latest`) and applies them to local SQLCipher | **Two explicit sub-stages enforced:**<br>• `api_pull_received` (HTTP response decoded only — NEVER sufficient for success!)<br>• `sqlite_committed` (local SQLCipher transaction committed AND `syn_replica_checkpoints` advanced without rollback). |
+| **1** | `local_save` | `sqlite_committed` | Emitted **strictly AFTER the owning SQLCipher transaction commits** (never inside an uncommitted `Transaction` callback!). Rollback of either a standalone `commit()` or an outer transaction NEVER emits `local_save`. |
+| **2** | `outbox_queued` | `sqlite_committed`, `recovered_from_outbox` | Emitted **strictly AFTER the owning SQLCipher transaction commits** the `syn_replica_commands` (`PENDING`) row, OR on outbox drain when a pre-existing committed `PENDING` row is picked up from SQLCipher after an outer transaction or restart. Never emitted inside an uncommitted transaction. |
+| **3** | `api_transport` | `request_sent`, `response_received`, `retry_401_refreshed`, `transport_failed` | Proves HTTP round-trip only (`X-Kallah-Trace-Id`, `X-Request-Id`, `http_status`, `duration_ms`, plus `X-Kallah-Trace-Dropped` and `X-Kallah-Trace-Degraded`). HTTP `200` on CP3 NEVER implies CP4/CP5/CP6 succeeded. |
+| **4** | `server_db_commit` | `receipt_applied`, `receipt_duplicate_applied`, `manifest_committed`, `report_stored`, `command_result_acked`, `rejected_or_conflict` | **Write commits ONLY:** Confirmed on `v2_commands` per-operation receipt (`APPLIED`/`duplicate_applied`), `POST /api/v1/media/manifest` (`manifest_committed`), `POST /api/v1/sync/v2/report-issue` (`report_stored`), and `POST /api/v1/devices/commands/<uid>/result` (`command_result_acked`). Read-only `GET` endpoints (`GET /api/v1/media/manifest`, `GET /api/v1/sync/v2/changes`, `GET /api/v1/devices/system-sync`, `GET /api/v1/voice-models/latest`) explicitly set **CP4 = `NOT_APPLICABLE`**! |
+| **5** | `r2_transfer` | `presign_issued`, `upload_accepted`, `download_received`, `download_parsed_unhashed`, `object_verified`, `transfer_failed` | **Strict three-way separation:**<br>• `presign_issued` (`partial`): API returned presigned URL only.<br>• `upload_accepted` (`partial`): HTTP PUT to R2 returned `2xx` — **insufficient for `object_verified`!**<br>• `object_verified` (`verified`): Recorded **ONLY** when remote/cryptographic object integrity is verified:<br>&nbsp;&nbsp;– **Media Upload:** `POST /api/v1/media/manifest` succeeds after R2 PUT (confirming server-recorded `object_key`, `sha256`, and `byte_size`), or remote metadata verification succeeds.<br>&nbsp;&nbsp;– **Media Download & App Update Download:** Downloaded bytes pass `SHA-256` + byte-length verification.<br>&nbsp;&nbsp;– **Voice Upload:** Because `/api/v1/voice-models/upload-url` currently has no remote post-PUT verification endpoint, upload stops honestly at `upload_accepted` (`partial`) unless remote verification is present — NEVER falsely marked `object_verified`!<br>&nbsp;&nbsp;– **Voice Download (`VoiceModelStore.pullLatestFromR2`):** Verifies `expected_sha256` / `sha256` and `byte_size` from `/api/v1/voice-models/latest` metadata when provided before marking `object_verified` (`verified`); if server metadata omits a digest, validates non-empty JSON + `TrainedVoiceModel.fromJson` schema and marks `download_parsed_unhashed` (`partial`) — NEVER falsely claiming cryptographic verification! |
+| **6** | `peer_pull_commit` | `api_pull_received`, `sqlite_committed`, `local_file_committed`, `pull_commit_failed` | **Strict separation of transport vs. SQLite vs. file/model commit:**<br>• `api_pull_received` (`partial`): Pull response decoded from HTTP.<br>• `sqlite_committed` (`verified`): Local **SQLCipher** transaction committed AND `syn_replica_checkpoints` advanced (`BusinessTransactionEngine` `v2_changes` / `v2_snapshot`).<br>• `local_file_committed` (`verified`): Local **file / model / preferences** write completed atomically (`MediaSyncService` image/font file, `VoiceModelStore` model JSON file, `SystemSyncEngine` APK/EXE download + cached notices/catalog). |
 
 ---
 
-## 2. Coverage Matrix Across All Six Existing POS Sync Engines & Domains
+## 2. Strict Separation: Sync Operation Status vs. Telemetry Health
 
-| Sync Domain / Engine | POS Engine File(s) | Checkpoints Emitted | Persistent Correlation Key(s) |
-|---|---|---|---|
-| **1. System Sync** | `system_sync/system_sync_engine.dart` | CP3 (`api_transport` on `/devices/system-sync`, `/app-updates/latest`), CP5 (`r2_transfer`: `presign_issued` -> `object_verified` APK/EXE SHA-256), CP6 (`peer_pull_commit`: catalog/policy cache committed) | `trace_id`, `request_id`, `catalog_revision`, `release_version` |
-| **2. Business & Financial v2 Sync** | `business_transaction/{http_business_replica,transaction_orchestrator}.dart` | CP1 (`local_save`), CP2 (`outbox_queued`), CP3 (`api_transport` on all 7 `/sync/v2/*` endpoints), CP4 (`server_db_commit` per command receipt), CP6 (`peer_pull_commit`: `api_pull_received` -> `sqlite_committed`) | `trace_id`, `operation_id` (`record_uid`), `request_id`, `aggregate_kind`, `aggregate_uid`, `change_seq`, `attempt_no` |
-| **3. Infrastructure & Device Commands** | `infrastructure/infrastructure_engine.dart`, `device_data_access/device_data_request_engine.dart` | CP3 (`api_transport` on `/sync[/v2]/capabilities`, `/devices/commands`, `/devices/commands/<uid>/result`), CP4 (`server_db_commit` on command result ack) | `trace_id`, `request_id`, `command_uid`, `installation_uid` |
-| **4. Media Sync (Images & Receipt Fonts)** | `image_process/media_sync_service.dart` | CP3 (`api_transport` on `/media/*`), CP4 (`server_db_commit` on `/media/manifest`), CP5 (`r2_transfer`: `presign_issued` -> `object_verified`), CP6 (`peer_pull_commit`: local media file + manifest committed) | `trace_id`, `request_id`, `media_uid`, `sha256_prefix` (12 chars) |
-| **5. Voice Model Sync** | `voice_model/voice_model_store.dart` | CP3 (`api_transport` on `/voice-models/*`), CP5 (`r2_transfer`: `presign_issued` -> `object_verified`), CP6 (`peer_pull_commit`: local model version committed) | `trace_id`, `request_id`, `model_version`, `sha256_prefix` (12 chars) |
-| **6. Settings, Policy & Controlling** | `sync/policy/*`, `controlling/controlling_engine.dart` | CP1–CP6 orchestration + `syncRecord` guard/exception reasons (`c3357a4`) + `reportRecordSyncIssue` (`report-issue`) correlation | `trace_id`, `operation_id`, `policy_revision`, `domain`, `aggregate_uid` |
+A core correctness guarantee of Revision 2 is that **normal offline POS operation is NEVER misreported as a telemetry failure**:
+
+| Dimension | Enum Values | Meaning |
+|---|---|---|
+| **Sync Operation Status** (`SyncOperationStatus`) | `offlinePending`, `inProgress`, `cloudCommitted`, `verifiedEndToEnd`, `held`, `conflict`, `failed` | Reflects the **business synchronization lifecycle** of the operation. An offline bill saved locally (`CP1=verified`, `CP2=verified`, `CP3..CP4=pending`, `CP5=notApplicable`) has `SyncOperationStatus.offlinePending` — healthy normal offline-first POS behavior! |
+| **Telemetry Health Status** (`TelemetryHealthStatus`) | `complete`, `enqueued`, `degradedLocal`, `degradedApi`, `degradedBoth` | Reflects **observability completeness only**:<br>• `complete`: `pendingFlushCount == 0` AND `droppedQueueOverflow == 0` AND `sinkFailureCount == 0` AND `truncatedEventCount == 0` AND `apiDegradedResponseCount == 0`.<br>• `enqueued`: Local events queued in memory awaiting async disk flush (0 errors).<br>• `degradedLocal`: Local queue overflow, sink write failure, or payload truncation occurred.<br>• `degradedApi`: Server returned `X-Kallah-Trace-Dropped > 0` or non-empty `X-Kallah-Trace-Degraded`.<br>• `degradedBoth`: Both local and API telemetry degradation occurred. |
 
 ---
 
-## 3. Persistent Correlation Across Retries, App Restarts & Peer Pull
+## 3. Deterministic Trace ID Stability Across Restarts, Retries & Ring-Buffer Eviction
 
-1. **Zero SQLCipher Migration Risk:**
-   - Existing `AppDatabase` (`DatabaseTables.version`), `syn_replica_commands`, `syn_replica_checkpoints`, `syn_replica_identity`, and `sys_policy_leases` are **NOT altered**.
-   - Local trace correlation is persisted in a dedicated, **environment-scoped, non-blocking ring-buffer file** (`sync_trace_ring_<env>_<scopeHash>.jsonl`) stored inside `AppEnvironment.documentsDirectory()` (or app support dir on DEV/TST Windows), where `<scopeHash>` is the first 16 hex chars of `SHA-256(env + tenantUid + branchUid + installationUid)`.
-   - Switching environments (`dev` / `tst` / `prd`) or accounts/branches immediately binds a separate ring-buffer file; zero cross-environment or cross-tenant data mixing is possible.
-2. **Survival Across App Restarts & Offline Retries:**
-   - When `BusinessTransactionEngine.commit` persists an outbox command (`record_uid = op_123`), `SyncTraceCorrelator` mints (or retrieves) a stable `trace_id` (`tr-pos-<24_hex>`) mapped to `operation_id = op_123` and enqueues CP1 (`local_save`) + CP2 (`outbox_queued`) asynchronously.
-   - If the app restarts while offline, `SyncTraceStore.loadIndex()` reconstructs the in-memory `operation_id -> trace_id` and `aggregate_key -> latest trace_id` maps from the bounded JSONL ring buffer on startup (with fallback to a deterministic `tr-pos-op-<sha256(record_uid)[0:20]>` if the original ring-buffer entry was evicted by rotation!).
-   - On retry #2, #3, ..., `SyncTraceCorrelator` sends the **same `X-Kallah-Trace-Id`** with incremented `attempt_no`, linking every HTTP retry and final server DB commit to the exact original offline save!
-   - On a peer device pulling `change_seq`, `SyncTraceCorrelator` correlates the pulled `aggregate_kind + aggregate_uid + record_uid + change_seq` with the pull request's `X-Kallah-Trace-Id` and emits CP6 (`api_pull_received` -> `sqlite_committed`).
+To guarantee 100% trace ID continuity even after ring-buffer eviction, offline intervals, app restarts, and repeated retries:
 
----
-
-## 4. Non-Blocking Guarantee, Memory/Disk Bounds & Honest Degraded Telemetry
-
-1. **Never Blocks Billing or Local SQLCipher:**
-   - `SyncTraceCorrelator.record(...)` is synchronous, O(1), non-throwing (`try/catch` isolated), and ONLY pushes a sanitized immutable `SyncTraceEvent` onto an in-memory bounded queue (`maxQueueLength = 256`).
-   - Disk flush runs strictly asynchronously on a single serialized microtask/isolate-safe writer **outside** all SQLCipher transactions. Any disk I/O error increments `sinkFailureCount` and NEVER propagates to callers.
-2. **Strict Memory & Disk Caps:**
-   - In-memory index cap: `maxOperationsInMemory = 500`, `maxEventsPerOperation = 24`.
-   - On-disk ring-buffer cap: `maxFileBytes = 2 * 1024 * 1024` (2 MB) with atomic temp-file compaction retaining the newest `1,000` sanitized events.
-   - Per-event serialized byte cap: `maxEventBytes = 2048` (oversized detail maps are deterministically truncated and flagged `DEGRADED_EVENT_TRUNCATED`).
-3. **Explicit Degraded Telemetry Accounting (Zero False Success):**
-   - `TelemetryHealthSnapshot` tracks:
-     - `eventsEnqueued`
-     - `eventsPersisted`
-     - `pendingFlushCount`
-     - `droppedQueueOverflow`
-     - `sinkFailureCount`
-     - `truncatedEventCount`
-     - `apiDegradedResponseCount` (from `X-Kallah-Trace-Dropped` / `X-Kallah-Trace-Degraded`)
-   - Telemetry status is `COMPLETE` **only** when `pendingFlushCount == 0` AND all degradation counters == `0`. Otherwise the inspector prominently renders **`TELEMETRY DEGRADED / INCOMPLETE`** with exact counts and reasons — never claiming full verification when events were dropped or failed to persist.
+1. **Canonical Unambiguous Scope Serialization:**
+   ```dart
+   // Unambiguous JSON array prevents delimiter-collision spoofing (e.g., "a|b"+"c" vs "a"+"b|c").
+   final canonicalScope = jsonEncode(<String>[
+     'kallah.trace.scope.v1',
+     env.name,               // 'dev' | 'tst' | 'prd'
+     tenantUid,
+     branchUid,
+     deviceUid,
+     userId.toString(),      // Explicit user/session identity included!
+     installationUid,
+   ]);
+   final scopeHash24 = KallahCrypto.sha256Hex(utf8.encode(canonicalScope)).substring(0, 24);
+   ```
+2. **Deterministic Operation Trace ID (From First Creation — Zero Random/Fallback Divergence!):**
+   - For every business/outbox operation identified by `record_uid` (`operation_id`):
+     ```dart
+     final canonicalOp = jsonEncode(<String>[
+       'kallah.trace.op.v1',
+       scopeHash24,
+       recordUid,
+     ]);
+     final traceId = 'tr-pos-${KallahCrypto.sha256Hex(utf8.encode(canonicalOp)).substring(0, 24)}';
+     ```
+   - Length: **31 characters**, strictly matches API regex `^[A-Za-z0-9_.:-]{8,64}$`, contains zero PII/secrets.
+   - **Guaranteed Stability:** Creation at offline save (attempt 0), restart #1, eviction of all 1,000 ring-buffer records, retry #1, retry #2, and final cloud commit all compute the **exact identical `trace_id`**!
+   - For non-outbox sync operations (e.g., `system-sync`, `v2_changes` pull, `media` upload/download keyed by `media_uid`, `voice` sync keyed by `model_version`/`sample_uid`, `device_commands` keyed by `command_uid`), deterministic IDs are derived from `[canonicalScope, domain, entityKey]` (for entity-scoped transfers) or `[canonicalScope, domain, cycleEpochMs, cycleSeq]` (for stateless polls), and preserved in-memory for the full HTTP -> CP4/CP5/CP6 lifecycle.
 
 ---
 
-## 5. Security & Sensitive Data Sanitization (`sync_trace_sanitizer.dart`)
+## 4. SQLCipher Transaction Boundary Safety (`commit` & `commitInTransaction`)
 
-- **Strict Field Allowlist:** Only structural sync metadata is accepted (`trace_id`, `operation_id`, `request_id`, `domain`, `checkpoint`, `sub_stage`, `status`, `attempt_no`, `http_status`, `duration_ms`, `route_template`, `aggregate_kind`, `aggregate_uid_short`, `change_seq`, `reason_code`, `env`, `degraded_reasons`, `ts_ms`).
-- **Explicit Redaction / Rejection Patterns:**
-  - Never accepts or logs `Authorization`, `Bearer`, `refresh_token`, `access_token`, `PRAGMA key`, `databaseKey`, `sqlcipher`, `password`, `pin`, `otp`, `secret`, `license_key`, `X-Amz-Signature`, `X-Amz-Credential`, raw presigned R2 URLs (only normalized host + path prefix without query string!), customer phone numbers (10–15 digits), email addresses, or bill/customer free-text payloads.
-  - Route paths are normalized to template form (`/api/v1/sync/v2/commands`, `/api/v1/devices/commands/<uid>/result`) before storage.
+`BusinessTransactionEngine.commitInTransaction(Transaction txn, LocalBusinessCommand command)` can run either inside `BusinessTransactionEngine.commit(command)` OR inside an **outer SQLCipher transaction** (e.g., `data_import_service.dart` bulk transactions or `ControllingEngine.commitInTransaction`).
+
+**Strict Post-Commit Rule (Zero Changes to `AppDatabase`):**
+1. Inside `commitInTransaction(txn, command, {List<PendingCommitTrace>? postCommitBuffer})`:
+   - **NEVER** emits `CP1 (local_save)` or `CP2 (outbox_queued)` while `txn` is open!
+   - Constructs an immutable `PendingCommitTrace(operationId: command.operation, domain: command.domain, aggregateUid: command.aggregate, baseRevision: command.baseRevision, ...)` and appends it to `postCommitBuffer` (if provided).
+2. Inside `BusinessTransactionEngine.commit(command)` and `enqueueLegacyInventory(...)`:
+   - Allocates a transaction-local `final pending = <PendingCommitTrace>[];`.
+   - Executes `await database.transaction((txn) => commitInTransaction(txn, command, postCommitBuffer: pending));`.
+   - **ONLY AFTER `database.transaction(...)` resolves successfully** calls `traceCorrelator?.recordCommittedLocalWrites(pending)` (which emits CP1 `sqlite_committed` + CP2 `sqlite_committed` asynchronously off the SQLCipher lock!).
+   - If `database.transaction(...)` throws and SQLCipher rolls back, `pending` is discarded in `catch` -> **ZERO** CP1/CP2 checkpoints are emitted!
+3. For **outer-transaction callers**:
+   - `BusinessTransactionEngine` and `ControllingEngine` expose `runTracedTransaction<T>(Future<T> Function(Transaction txn, List<PendingCommitTrace> postCommitBuffer) action)` which wraps `database.transaction`, passes `postCommitBuffer`, flushes CP1+CP2 ONLY if the outer `database.transaction` commits, and discards ALL buffered traces if ANY step in the outer transaction throws/rolls back!
+   - If a legacy outer caller invokes `commitInTransaction(txn, command)` without passing `postCommitBuffer`, NO speculative CP1/CP2 event is emitted inside `txn`; when the outbox worker later reads the committed `PENDING` row from `syn_replica_commands`, it emits CP2 (`recovered_from_outbox`) safely after verifying real SQLCipher persistence.
 
 ---
 
-## 6. Six-Checkpoint In-App Sync Inspector UI (`sync_inspector_view.dart`)
+## 5. Singleton Lifecycle Safety (`MediaSyncService.instance`)
 
-- **Non-Intrusive Entry Point:** Added as a clean **"Sync Inspector"** action/section inside existing `lib/features/administration/backup_sync_page.dart` (preserving all existing Encrypted Local Backups, Safe Restore Preview, Business Sync Queue & Checkpoints, Retry Sync, and Sync Conflict Review sections untouched!).
-- **Environment & Access Gate:**
-  - Enabled by default on `KallahDbEnv.dev` (`AppEnvironment.buildEnvironment == KallahDbEnv.dev`).
-  - On non-DEV builds, hidden unless explicitly permitted by authorized admin diagnostics policy; strictly **read-only** (never mutates SQLCipher tables, activation state, or outbox rows).
-- **What the Inspector Displays:**
-  1. **Telemetry Health Banner:** Live `COMPLETE` vs. `DEGRADED / INCOMPLETE` indicator with exact queue, persisted, dropped, sink-failure, and API-degraded counters.
-  2. **Environment & Scope Strip:** Current `env` (`dev`), `installation_uid` (short prefix), pending outbox count (`syn_replica_commands`), and active sync hold (if any).
-  3. **Filter & Search Bar:** Filter by `trace_id`, `operation_id`, sync domain (`System`, `Business/Financial`, `Infrastructure`, `Media`, `Voice`, `Settings`), or status (`Verified`, `In Progress`, `Failed`, `Degraded`).
-  4. **Six-Checkpoint Timeline Cards:** Each tracked operation shows all 6 checkpoints with distinct icons/badges:
-     - `1. Local Save` -> `2. Outbox` -> `3. API Transport (HTTP + Request ID)` -> `4. Server DB Commit` -> `5. R2 Transfer (Presign vs. Verified)` -> `6. Peer Pull (Received vs. SQLite Committed)`
-  5. **One-Tap Sanitized Copy:** Copies a pre-sanitized JSON trace summary (`trace_id`, `operation_id`, `request_id`, checkpoint timeline, `reason_code`, `telemetry_health`) for instant cross-lookup against API Wave 1A logs — zero credentials, tokens, or customer PII.
+`MediaSyncService.instance` is a process-wide singleton whose session is already managed via `attachSessionProvider` / `detachSessionProvider`. Wave 1C enforces matching lifecycle ownership for tracing:
+- Add `attachTraceCorrelator(SyncTraceCorrelator correlator)` and `detachTraceCorrelator(SyncTraceCorrelator correlator)` (checking `identical(_traceCorrelator, correlator)` before clearing, matching `detachSessionProvider`).
+- In `detachSessionProvider(provider)`, if `identical(_sessionProvider, provider)` clears the session provider, also clear `_traceCorrelator = null` defensively unless a newer session already replaced it.
+- Before recording any trace event or injecting `X-Kallah-Trace-Id`, `MediaSyncService` checks `correlator.matchesSession(session)` (verifying exact match on `env`, `tenantUid`, `branchUid`, `deviceUid`, `userId`, `installationUid`). A stale correlator from a prior environment, account, or user can **never** receive events or headers from a new session!
+
+---
+
+## 6. Coverage Matrix Across All Six Existing POS Sync Engines & Domains
+
+| Sync Domain / Engine | POS File(s) | CP1 | CP2 | CP3 | CP4 | CP5 | CP6 |
+|---|---|---|---|---|---|---|---|
+| **1. System Sync** | `system_sync/system_sync_engine.dart` | `N/A` | `N/A` | `/devices/system-sync`, `/app-updates/latest` | `N/A` | App update R2 `presign_issued` -> `object_verified` (SHA-256) | `api_pull_received` -> `local_file_committed` (cache/binary) |
+| **2. Business & Financial v2 (Push)** | `business_transaction/{transaction_orchestrator,http_business_replica}.dart` | `sqlite_committed` (post-commit only) | `sqlite_committed` (post-commit only) | `POST /sync/v2/commands` | Per-op `receipt_applied` / `receipt_duplicate_applied` / `rejected_or_conflict` | `N/A` | `N/A` |
+| **2b. Business & Financial v2 (Peer Pull / Snapshot)** | `business_transaction/{transaction_orchestrator,http_business_replica}.dart` | `N/A` | `N/A` | `GET /sync/v2/changes`, `GET /sync/v2/snapshot`, `POST /sync/v2/checkpoints` | `N/A` (or `report_stored` on `POST /sync/v2/report-issue`) | `N/A` | `api_pull_received` -> `sqlite_committed` (SQLCipher + checkpoint advance) |
+| **3. Infrastructure & Device Commands** | `infrastructure/infrastructure_engine.dart`, `device_data_access/device_data_request_engine.dart` | `N/A` | `N/A` | `/sync[/v2]/capabilities`, `/devices/commands` | `command_result_acked` on `POST /devices/commands/<uid>/result` (`N/A` on `GET`) | `N/A` | `N/A` |
+| **4a. Media Sync (Upload + Manifest Push)** | `image_process/media_sync_service.dart` | `N/A` | `N/A` | `POST /media/upload-url`, `POST /media/manifest` | `manifest_committed` (`POST /media/manifest` ONLY) | `presign_issued` -> `upload_accepted` (R2 PUT 2xx) -> `object_verified` (post-manifest confirmation) | `N/A` |
+| **4b. Media Sync (Manifest Pull + Download)** | `image_process/media_sync_service.dart` | `N/A` | `N/A` | `GET /media/manifest`, `POST /media/download-url` | **`N/A`** (read-only `GET /media/manifest`) | `presign_issued` -> `object_verified` (R2 GET + SHA-256/byte check) | `api_pull_received` -> `local_file_committed` |
+| **5a. Voice Model Sync (Upload)** | `voice_model/voice_model_store.dart` | `N/A` | `N/A` | `POST /voice-models/upload-url` | `N/A` | `presign_issued` -> `upload_accepted` (partial; honest since no remote verify endpoint) | `N/A` |
+| **5b. Voice Model Sync (Pull)** | `voice_model/voice_model_store.dart` | `N/A` | `N/A` | `GET /voice-models/latest` | **`N/A`** (read-only `GET`) | `presign_issued` -> `object_verified` (if server digest verified) OR `download_parsed_unhashed` (partial if no server digest) | `api_pull_received` -> `local_file_committed` (local model JSON file) |
+| **6. Settings, Policy & Controlling** | `sync/policy/*`, `controlling/controlling_engine.dart` | Via v2 push | Via v2 push | `syncRecord`, `reportRecordSyncIssue` | `report_stored` on `report-issue` | `N/A` | Via v2 pull |
+
+---
+
+## 7. Security, Non-Blocking Bounds & Strictly DEV-Gated Inspector Access
+
+1. **Non-Blocking & Bounded Storage:**
+   - Synchronous O(1) non-throwing enqueue (`maxQueueLength = 256`), serialized async disk flush outside SQLCipher locks, ring-buffer cap `maxRecords = 1000` / `maxFileBytes = 2 MB` / `maxEventBytes = 2048`.
+   - File path: `<envIsolatedDir>/sync_traces/sync_trace_ring_<env>_<scopeHash24>.jsonl` (includes `env`, `tenantUid`, `branchUid`, `deviceUid`, `userId`, `installationUid` via canonical JSON serialization).
+   - Zero billing or SQLCipher impact if trace disk I/O fails or overflows (`sinkFailureCount` / `droppedQueueOverflow` incremented transparently).
+2. **Strict Sanitization Allowlist:**
+   - Only structural sync metadata fields allowed; blocks/redacts `Authorization`, `Bearer`, `access_token`, `refresh_token`, `PRAGMA key`, `databaseKey`, `sqlcipher`, `password`, `pin`, `otp`, `secret`, `license_key`, `X-Amz-Signature`, `X-Amz-Credential`, raw presigned URL query strings, 10–15 digit phone numbers, email addresses, and free-text customer/bill payloads.
+3. **Strict Inspector Access Gate (DEV-Only Default):**
+   - Visible and accessible **ONLY when `AppEnvironment.buildEnvironment == KallahDbEnv.dev`** unless an existing verified diagnostics permission in the active signed session policy explicitly authorizes access (no ad-hoc bypass toggle; hidden and disabled on `tst` and `prd` builds).
+   - Strictly read-only UI inside `Backup & Sync` displaying: Telemetry Health Banner (separate from Sync Operation Status), Scope Strip, Search/Filter bar, Six-Checkpoint Timeline Cards (including explicit `NOT_APPLICABLE` & `PARTIAL` states), and one-tap sanitized JSON summary copy.
