@@ -1,0 +1,750 @@
+diff --git a/docs/architecture/DEV_ARCHITECTURE.md b/docs/architecture/DEV_ARCHITECTURE.md
+new file mode 100644
+index 0000000..c898f40
+--- /dev/null
++++ b/docs/architecture/DEV_ARCHITECTURE.md
+@@ -0,0 +1,165 @@
++# KALLAH API (`Dev_v01`) — Architecture & Baseline Governance Document
++
++> **Repository:** `dnatechy/App_api.kallah.in`  
++> **Branch Scope:** `Dev_v01` ONLY  
++> **Baseline Commit SHA:** `86d080a829dd0024b361fcb5b51fe814a0749b91` (`2026-12-11 21:31:04 +0530`)  
++> **Paired POS Baseline:** `mani-baskar/App_Kallah_POS` @ `Dev_v01` (`eac65cbd86dde1778180b3493d840c1e1b2894dc`)  
++> **Status:** Wave 0 Documentation Baseline (Zero Runtime / Structural Code Changes Applied)
++
++---
++
++## 1. Baseline Verification Status (Honest Separation)
++
++Unexecuted tests are **never** marked as passed.
++
++| Verification Check | Status | Scope / Notes |
++|---|---|---|
++| Git HEAD SHA verification (`App_api.kallah.in@Dev_v01`) | **VERIFIED** | `86d080a829dd0024b361fcb5b51fe814a0749b91` |
++| Python bytecode compile (`python3 -m compileall -q app .ai/tests .ai/scripts`) | **VERIFIED** | Exited `0` with zero syntax errors |
++| AST route & import dependency extraction (`app/modules/*`) | **VERIFIED** | `166` blueprint routes + `2` root endpoints (`/` & `/check`) = `168` total; `21,063` Python lines |
++| Isolated Python unit/sync/admin test suites (`60` test files in `.ai/tests/`) | **PENDING_OWNER_EXECUTION** | Flask/SQLAlchemy/PyMySQL venv not present in documentation sandbox; must run on owner Windows/DEV venv |
++| Live DEV MariaDB & Cloudflare R2 read-only preflight (`verify_api.py --environment DEV`) | **PENDING_OWNER_EXECUTION** | Requires owner DEV `.env`, MariaDB (`dnatechy_kallah`), and R2 (`kallah-dev`) |
++| API request latency & sync batch performance baseline | **PENDING_OWNER_EXECUTION** | Must be captured via PowerShell commands in Section 6 before Wave 1A |
++| Real two-device DEV acceptance suite | **PENDING_OWNER_EXECUTION** | Required Phase 1 exit gate (Wave 1E) before Phase 2 |
++| Executed checks that failed | **NONE (0 FAILED)** | No executed Wave 0 read-only check failed |
++
++---
++
++## 2. Environment Boundaries & Isolation Contract (Mandatory)
++
++| Boundary | Actual Existing `Dev_v01` Contract | Must-Preserve Rule |
++|---|---|---|
++| **Git Branch Scope** | `Dev_v01` (child checkout `~/api.kallah.in/dev` behind `Hosting_v01`) | Work **exclusively** on `Dev_v01`. Never modify `Hosting_v01`, `Test_v01`, `prd_v01`, `Publish`, or shared root `.env`. |
++| **Gateway Pinning** | `KALLAH_DEPLOY_ENV=dev`; routes via `/dev/api/v1/*`, `X-Kallah-Route: dev`, `X-Kallah-Env: dev`, or `LD-` activation key prefix | `app/__init__.py` enforces `409 ENVIRONMENT_MISMATCH` if `X-Kallah-Env` conflicts with `KALLAH_DEPLOY_ENV`. Zero cross-environment fallback. |
++| **Database Target** | MariaDB `dnatechy_kallah` via `app/core/database.py` (`_resolve_db_name`) | `KALLAH_DEPLOY_ENV=dev` rejects cross-environment DB access (`RuntimeError`). Local DEV LAN MariaDB enforces TLS by default unless explicitly opted out on private LAN. |
++| **Object Storage (R2)** | Cloudflare R2 bucket `kallah-dev` via `app/integrations/r2.py` | Strict scoped bucket (`kallah-dev`). Never access `kallah-tst` or `kallah` (PRD). |
++| **HTTP Contract & Admin Compatibility** | `166` `/api/v1/*` + `/api/v1/admin/*` routes + `/` + `/check`; JSON envelope `{"success": bool, "data"|"error": ..., "request_id": ...}` | Zero URL, HTTP method, payload schema, error code, or Admin compatibility breakage. |
++
++---
++
++## 3. ACTUAL EXISTING ARCHITECTURE (`Dev_v01@86d080a`)
++
++This section describes the codebase **as it actually exists today**, before any Wave 1 changes.
++
++```text
++┌──────────────────────────────────────────────────────────────────────────────┐
++│           ACTUAL EXISTING API RUNTIME (App_api.kallah.in @ Dev_v01)          │
++├──────────────────────────────────────────────────────────────────────────────┤
++│  Entry: Hosting_v01 passenger_wsgi.py (--worker dev) OR Windows local_dev.py │
++│    └── app/__init__.py :: create_app()                                       │
++│         ├── before_request: mints g.request_id (24 hex chars) + env check    │
++│         ├── after_request: security headers + X-Request-ID                   │
++│         ├── register_error_handlers(app) (app/core/errors.py)                │
++│         └── registers 15 Flask blueprints (166 routes) + / + /check          │
++├──────────────────────────────────────────────────────────────────────────────┤
++│  CORE LAYER (app/core/ — 10 files)                                           │
++│   config.py (437L) | database.py (111L) | security.py | errors.py            │
++│   response.py | feature_policy.py (232L) | business_access.py                │
++│   business_catalog.py | device_crypto.py | device_schema.py | pilot.py       │
++│   NOTE: No request trace_id propagation, no DB commit/rollback hooks,        │
++│         no bounded async structured telemetry logger.                        │
++├──────────────────────────────────────────────────────────────────────────────┤
++│  MONOLITHIC & TANGLED MODULE LAYER (app/modules/ — 15 modules, 21,063L)      │
++│   ├── sync/service.py ................ 5,313 lines (v1 + all 30 v2 domains   │
++│   │                                    + financial graph + record-check)     │
++│   ├── devices/service.py ............. 1,760 lines + system_sync.py (685L)   │
++│   ├── platform_admin/management.py ... 1,745 lines + service.py (624L)       │
++│   ├── sync/business/module_graphs.py .   813 lines + customers.py (273L)     │
++│   ├── business_counter/service.py ....   802 lines (overlaps phase1/sync)    │
++│   ├── media_sync/service.py ..........   662 lines (R2 upload/manifest/dl)   │
++│   └── Circular imports across sync <-> business_counter/devices/inventory/   │
++│       phase1/purchases/suppliers AND devices <-> platform_admin.             │
++├──────────────────────────────────────────────────────────────────────────────┤
++│  PERSISTENCE & INTEGRATIONS                                                  │
++│   ├── app/core/database.py (SQLAlchemy 2.0 + PyMySQL, lazy lru_cache engine) │
++│   │    Writers use BOTH transaction() AND direct get_engine().begin()        │
++│   └── app/integrations/r2.py (boto3 S3 client for Cloudflare R2 kallah-dev)  │
++└──────────────────────────────────────────────────────────────────────────────┘
++```
++
++### Actual Existing Structural Pain Points
++1. **Sync Monolith:** `app/modules/sync/service.py` (`5,313` lines) combines 7 distinct concerns (v1 legacy sync, v2 capability/schema guards, regional/branch settings/work items, 8 inventory domain writers, supplier/CRM writers, financial graph validation/ledgers/writers, and v2 transport orchestrators).
++2. **Circular Cross-Module Imports:** `sync` imports from 6 sibling business modules while all 6 sibling modules import back from `sync` (detailed in `MODULE_OWNERSHIP_AND_DEPENDENCIES.md`).
++3. **No Unified End-to-End Traceability:** `g.request_id` is freshly generated per HTTP request and never linked across POS local save, outbox retries, DB commit/rollback events, R2 presign/upload operations, or peer-device pull cursors.
++4. **BOM Encoding Artifact Observed:** At least one Python file under `app/modules/business_counter/` contains a leading UTF-8 BOM (`U+FEFF`), which caused naive `ast.parse` without `utf-8-sig` to fail (verified during Wave 0 inspection).
++
++---
++
++## 4. Known Existing Defects (Documented — Preserved Untouched in Wave 0 & 1A–1C)
++
++Per Safeguard #11, these two known defects are **not** mixed into structural refactors; they are scheduled for separately approved functional patches in **Wave 1D** before Phase 2:
++
++1. **Defect 1 — `voidPostedBill` Financial Soft-Delete Tombstone Rejection:**
++   - **Location:** POS `lib/features/sales/sales_service.dart` (`voidPostedBill`, line 2128) ↔ API `app/modules/sync/service.py` (financial-graph validation).
++   - **Behavior:** POS emits financial tombstones for voided posted bills, which the current API financial-graph guard rejects. Local bill deletion does not equate to verified hosting or peer-device sync.
++2. **Defect 2 — `FeatureJsonStore` Permission Key Mismatch & Offline Local-`SYNCED` Fallback:**
++   - **Location:** POS `lib/core/common/feature_json_store.dart` (lines 74, 85, 101) ↔ API `app/modules/devices/system_sync.py` (`REPLICABLE_BRANCH_SETTING_KEYS`).
++   - **Behavior:** POS writes using `canonicalKey: 'inventory.products.update'` (not present in `InventoryFunctionKeys`) and catches write/offline errors by persisting locally as `sync_status = 'SYNCED'` without enqueuing an outbox command, preventing guaranteed peer delivery of branch print settings.
++3. **Gateway / Hosting Verification Note (Out of `Dev_v01` Code Scope — Owned by `Hosting_v01`):**
++   - `Hosting_v01`'s `.ai/scripts/hosting/verify_api.py` (`probe()` line 19 / `verify_prd_updates()` line 87) attempts `json.loads()` on non-HEAD responses including `POST`/`PUT`/`DELETE` 405/403 rejections where Apache/Passenger may return HTML. Logged for awareness only; `Hosting_v01` is strictly untouched during `Dev_v01` work.
++
++---
++
++## 5. PROPOSED TARGET ARCHITECTURE (`Dev_v01` Only — Not Yet Applied)
++
++> **Notice:** Nothing in this section has been implemented yet. Each wave requires an approved Pre-Wave Change Manifest before any structural change occurs.
++
++```text
++┌──────────────────────────────────────────────────────────────────────────────┐
++│            PROPOSED TARGET ARCHITECTURE (App_api.kallah.in @ Dev_v01)        │
++├──────────────────────────────────────────────────────────────────────────────┤
++│  1. CORE FOUNDATION & NON-BLOCKING OBSERVABILITY (Wave 1A)                   │
++│     ├── app/core/tracing.py : X-Kallah-Trace-Id + persistent operation_uid   │
++│     │   correlation + bounded async queue logger (strictly redacted,         │
++│     │   drop-oldest overflow policy, zero blocking on request/tx path)       │
++│     ├── app/core/database.py : SQLAlchemy engine begin/commit/rollback hooks │
++│     │   instrumenting BOTH transaction() AND direct get_engine().begin()     │
++│     └── app/integrations/r2.py : non-blocking R2 operation trace hooks       │
++├──────────────────────────────────────────────────────────────────────────────┤
++│  2. UNCHANGED EXTERNAL ROUTE SURFACE (100% of 168 Endpoints Preserved)       │
++│     Central catalog & unchanged Flask blueprints (/api/v1/*, /api/v1/admin/*)│
++├──────────────────────────────────────────────────────────────────────────────┤
++│  3. DECOMPOSED SYNC ENGINE BEHIND COMPATIBILITY FACADE (Wave 1B)             │
++│     app/modules/sync/service.py becomes a thin re-export facade delegating:  │
++│     ├── sync/transport/   : v1 legacy, v2 commands, changes, snapshot,       │
++│     │                       checkpoints, record_check                        │
++│     ├── sync/context/     : scope/epoch, capabilities, schema guards, policy │
++│     ├── sync/domains/     : financial_graph, inventory, suppliers_crm,       │
++│     │                       settings_regional, work_items                    │
++│     └── Shared contracts break circular imports with business modules        │
++├──────────────────────────────────────────────────────────────────────────────┤
++│  4. CLEARLY GROUPED BUSINESS & PLATFORM DOMAINS (Wave 1B)                    │
++│     Identity & Devices | Business Operations | Media & Distribution | Admin  │
++│     (All existing imports & blueprint registrations preserved)               │
++└──────────────────────────────────────────────────────────────────────────────┘
++```
++
++---
++
++## 6. Read-Only Windows PowerShell Baseline Commands (Owner Execution)
++
++Run these **read-only** PowerShell commands inside your local `App_api.kallah.in` checkout (on `Dev_v01`) before approving Wave 1A, and archive the output as the locked Wave 0 baseline:
++
++```powershell
++# 1. Verify branch, exact HEAD SHA, and clean working tree (read-only)
++git rev-parse --abbrev-ref HEAD
++git rev-parse HEAD
++git status --short
++
++# 2. Verify Python bytecode compilation (read-only)
++python -m compileall -q app .ai/tests .ai/scripts
++if ($LASTEXITCODE -eq 0) { Write-Output "API_COMPILEALL_OK" }
++
++# 3. Capture isolated baseline unit test results & duration (read-only, SQLite fixtures)
++$env:PYTHONPATH = ".;.ai/scripts"
++$testTiming = Measure-Command {
++    python -m unittest discover -s .ai/tests -p "test_*.py" -v
++}
++Write-Output ("TEST_EXIT_CODE=" + $LASTEXITCODE)
++Write-Output ("TEST_DURATION_SECONDS=" + [math]::Round($testTiming.TotalSeconds, 2))
++
++# 4. Optional read-only DEV DB/R2/API preflight (only if local DEV .env is configured)
++# python -B .ai/scripts/hosting/verify_api.py --environment DEV
++```
++
++> **Rule:** Never run DDL, migrations, `git reset --hard`, or `Hosting_v01` deploy commands during baseline capture.
+diff --git a/docs/architecture/DEV_ROLLBACK_RUNBOOK.md b/docs/architecture/DEV_ROLLBACK_RUNBOOK.md
+new file mode 100644
+index 0000000..563d0e4
+--- /dev/null
++++ b/docs/architecture/DEV_ROLLBACK_RUNBOOK.md
+@@ -0,0 +1,88 @@
++# KALLAH API (`Dev_v01`) — Non-Destructive Rollback Runbook
++
++> **Repository:** `dnatechy/App_api.kallah.in`  
++> **Branch Scope:** `Dev_v01` ONLY  
++> **Locked Wave 0 Baseline SHA:** `86d080a829dd0024b361fcb5b51fe814a0749b91`  
++> **Safety Mandate (Safeguards #3, #4, #14):** Rollback MUST NEVER execute destructive Git resets on shared history (`git reset --hard`), destructive directory cleanups (`git clean -fd`), database drops/truncations, encryption/signing key rotations, or any edits to `Hosting_v01`, `Test_v01`, `prd_v01`, `Publish`, or shared `.env`.
++
++---
++
++## 1. Golden Rules Before Any Rollback
++
++1. **Preserve All Data & State:** Never drop or truncate tables in `dnatechy_kallah`, never delete `ops_replica_log` idempotency rows, never revoke active DEV device sessions, and never delete `kallah-dev` R2 objects.
++2. **Preserve Fast-Forward Compatibility:** `Hosting_v01`'s `Scripts/hosting/deploy.sh --dev` enforces **fast-forward-only** updates (`git merge --ff-only`). Therefore, reverting any pushed `Dev_v01` wave MUST use **`git revert`** (which creates a new forward commit restoring prior code) rather than `git reset --hard` + force-push.
++3. **Strict Branch & Env Isolation:** Confirm `git rev-parse --abbrev-ref HEAD` equals `Dev_v01` before running any command. Never touch `Hosting_v01`, `Test_v01`, `prd_v01`, `Publish`, or shared `.env`.
++
++---
++
++## 2. Scenario A — Rollback Local Uncommitted Changes (Safe Non-Destructive Stash)
++
++Use this if a wave has been applied locally on Windows but **not yet committed** and you want to return cleanly to the previous commit without deleting your work:
++
++```powershell
++# Verify branch is strictly Dev_v01
++$branch = git rev-parse --abbrev-ref HEAD
++if ($branch -ne "Dev_v01") { throw "Abort: expected Dev_v01, found $branch" }
++
++# Save local edits safely into a named stash (includes untracked files; nothing is permanently deleted)
++git stash push -u -m ("wave-rollback-backup-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
++
++# Confirm clean status at baseline commit
++git status --short
++git rev-parse HEAD
++```
++
++---
++
++## 3. Scenario B — Rollback a Committed Wave on `Dev_v01` (Fast-Forward Safe `git revert`)
++
++Use this if a wave commit (e.g., Wave 1A or Wave 1B) was committed and/or pushed to `origin/Dev_v01` and needs to be rolled back safely without breaking cPanel fast-forward deployment:
++
++```powershell
++# 1. Confirm strictly Dev_v01 and clean working tree
++$branch = git rev-parse --abbrev-ref HEAD
++if ($branch -ne "Dev_v01") { throw "Abort: expected Dev_v01, found $branch" }
++git status --short
++
++# 2. Inspect recent commits to identify exact SHA(s) to revert (newest first)
++git log --oneline -n 10
++
++# 3. Revert the target wave commit(s) cleanly without rewriting history
++# Replace <WAVE_COMMIT_SHA> with the exact commit hash (or range OLDER..NEWER)
++git revert --no-edit <WAVE_COMMIT_SHA>
++
++# 4. Re-verify bytecode compilation and isolated test suite before pushing
++python -m compileall -q app .ai/tests .ai/scripts
++$env:PYTHONPATH = ".;.ai/scripts"
++python -m unittest discover -s .ai/tests -p "test_*.py" -v
++
++# 5. Push forward revert commit to origin/Dev_v01 ONLY
++git push origin Dev_v01
++```
++
++---
++
++## 4. Scenario C — Rollback Hosted DEV API Sector (cPanel, `Dev_v01` Child Only)
++
++Because `git revert` produces a clean **fast-forward** commit on `origin/Dev_v01`, the existing cPanel DEV deployment flow rolls back the `dev` child worker cleanly **without modifying `Hosting_v01`, `tst`, `prd`, `Publish`, or shared `.env`**:
++
++```bash
++# Run on cPanel ONLY after pushing the fast-forward git revert commit to origin/Dev_v01:
++cd ~/api.kallah.in
++git -C ~/api.kallah.in branch --show-current        # Must print: Hosting_v01
++git -C ~/api.kallah.in/dev branch --show-current    # Must print: Dev_v01
++
++# Fast-forward update ONLY the dev child checkout (does NOT touch tst, prd, Hosting_v01, or .env)
++bash Scripts/hosting/deploy.sh --dev
++```
++
++---
++
++## 5. Post-Rollback Verification Checklist
++
++- [ ] `git rev-parse --abbrev-ref HEAD` is `Dev_v01`
++- [ ] `python -m compileall -q app .ai/tests .ai/scripts` passes
++- [ ] Isolated API unit/sync/admin suites pass
++- [ ] `GET https://api.kallah.in/dev/api/v1/health` returns `200` with `"environment": "dev"`
++- [ ] Existing DEV device activation, `dnatechy_kallah` tables, `ops_replica_log` idempotency history, and `kallah-dev` R2 objects remain 100% intact
++- [ ] `Hosting_v01`, `Test_v01`, `prd_v01`, `Publish`, and shared `.env` show zero diff
+diff --git a/docs/architecture/MODULE_OWNERSHIP_AND_DEPENDENCIES.md b/docs/architecture/MODULE_OWNERSHIP_AND_DEPENDENCIES.md
+new file mode 100644
+index 0000000..6012a6a
+--- /dev/null
++++ b/docs/architecture/MODULE_OWNERSHIP_AND_DEPENDENCIES.md
+@@ -0,0 +1,98 @@
++# KALLAH API (`Dev_v01`) — Module Ownership & Dependency Map
++
++> **Repository:** `dnatechy/App_api.kallah.in`  
++> **Branch Scope:** `Dev_v01` ONLY  
++> **Baseline Commit SHA:** `86d080a829dd0024b361fcb5b51fe814a0749b91` (`2026-12-11 21:31:04 +0530`)  
++> **Extraction Method:** Verified AST import graph across `app/modules/**/*.py` (`utf-8-sig`) and file line counts.
++
++---
++
++## 1. ACTUAL EXISTING Module Ownership & Size Inventory (`Dev_v01@86d080a`)
++
++| Module (`app/modules/<name>`) | Routes | Key Largest Files (Verified Lines) | Actual Existing Responsibility | Verified Outbound `app.*` Dependencies |
++|---|---:|---|---|---|
++| `sync` | 17 | `service.py` (5,313L), `business/module_graphs.py` (813L), `business/customers.py` (273L) | v1 Phase-0 sync, all 30 v2 domains, operational read sync, dashboard/module sources, sales changes, record-check | `app.core`, `business_counter`, `devices`, `inventory`, `phase1`, `purchases`, `suppliers` |
++| `devices` | 21 | `service.py` (1,760L), `system_sync.py` (685L), `routes.py` (239L) | Device activation, session/status, secret recovery, system sync, replicable branch settings, device commands | `app.core`, `auth`, `platform_admin`, `sync` |
++| `platform_admin` | 48 | `management.py` (1,745L), `service.py` (624L), `routes.py` (520L), `role_feature_batch.py` (355L) | Admin mobile challenge/session/step-up, tenant/branch/plan/role/feature management, license key vault, CLI | `app.core`, `devices` |
++| `business_counter` | 38 | `service.py` (802L), `routes.py` (290L), `reports.py` (255L), `assets.py` (247L) | Branch counter APIs: sales, cash, orders, returns, customers, employees, expenses, assets, reports, exports, preferences | `app.core`, `inventory`, `phase1`, `purchases`, `suppliers`, `sync` |
++| `media_sync` | 5 | `service.py` (662L) | R2 presigned upload/download URLs, media manifests, branch receipt font & product image catalog search | `app.core`, `app.integrations` |
++| `auth` | 3 | `service.py` (383L) | Device/user authentication, refresh session lifecycle (`chk_org_auth_max30` bounded), logout | `app.core` |
++| `phase1` | 8 | `service.py` (372L) | Phase-1 transactional state, operations, documents, receipts, cash session entries, history | `app.core`, `inventory`, `suppliers`, `sync` |
++| `purchases` | 4 | `workflow.py` (248L) | Purchase documents, purchase operations, operation receipts | `app.core`, `inventory`, `phase1`, `suppliers`, `sync` |
++| `suppliers` | 8 | `service.py` (198L), `directory.py`, `repository.py`, `access.py` | Supplier operations, receipts, and normalized supplier directory reads/writes | `app.core`, `auth`, `sync` |
++| `inventory` | 5 | `stock.py` (217L) | Catalog read, branch products, stock balance, stock adjustments & receipts | `app.core`, `suppliers`, `sync` |
++| `diagnostics` | 4 (+`/check`) | `routes.py` (240L) | Owner-gated DB, R2, connection, and environment diagnostics + `/check` dashboard | `app.core`, `app.integrations`, `app_updates`, `auth`, `sync` |
++| `app_updates` | 1 | `service.py`, `routes.py` | Scoped Android/Windows release manifest & 600s presigned R2 installer downloads | `app.core`, `app.integrations` |
++| `voice_models` | 2 | `service.py`, `routes.py` | R2 voice model upload URLs & latest model metadata | `app.core`, `app.integrations` |
++| `capabilities` | 1 | `routes.py` | Business capability summary endpoint | `app.core`, `sync` |
++| `health` | 1 | `routes.py` | Lightweight environment-tagged liveness endpoint | `app.core` |
++
++### Shared Core & Integrations (`app/core/` & `app/integrations/`)
++- `app/core/config.py` (437L): Environment loading, DEV/TST/PRD isolation rules, local DEV MariaDB/TLS configuration.
++- `app/core/database.py` (111L): Lazy SQLAlchemy/PyMySQL engine cache, `current_db_env()`, `_resolve_db_name()`, `transaction()`, `check_database()`.
++- `app/core/feature_policy.py` (232L): Tenant/plan/role/branch entitlement resolution.
++- `app/core/security.py`, `device_crypto.py`, `device_schema.py`, `business_access.py`, `business_catalog.py`, `errors.py`, `response.py`, `pilot.py`.
++- `app/integrations/r2.py`: Lazy `boto3` S3v4 client bound to scoped `R2_BUCKET` (`kallah-dev` in DEV).
++
++---
++
++## 2. ACTUAL EXISTING Circular Dependency Graph (Verified Bottlenecks)
++
++```text
++  ┌───────────────────┐          imports back           ┌──────────────────────┐
++  │       sync        │ ◀──────────────────────────────▶│   business_counter   │
++  │   (service.py     │ ◀──────────────────────────────▶│   devices            │
++  │    5,313 lines)   │ ◀──────────────────────────────▶│   inventory          │
++  │                   │ ◀──────────────────────────────▶│   phase1             │
++  │                   │ ◀──────────────────────────────▶│   purchases          │
++  │                   │ ◀──────────────────────────────▶│   suppliers          │
++  └───────────────────┘                                 └──────────────────────┘
++
++  ┌───────────────────┐          mutual import          ┌──────────────────────┐
++  │      devices      │ ◀──────────────────────────────▶│    platform_admin    │
++  └───────────────────┘                                 └──────────────────────┘
++
++  ┌───────────────────┐  imports  ┌──────────┐  imports ┌──────────────────────┐
++  │ business_counter  │ ────────▶ │purchases │ ───────▶ │ phase1 / suppliers / │
++  └───────────────────┘           └──────────┘          │ inventory            │
++                                                        └──────────────────────┘
++```
++
++**Why this hurts debugging & tracing:**
++- Tracing a single branch-setting or financial mutation crosses back and forth between `sync`, `devices`, `business_counter`, `phase1`, and `inventory` via late/inline imports inside function bodies.
++- Refactoring any single domain risks subtle import-order bugs unless shared primitives are extracted cleanly.
++
++---
++
++## 3. PROPOSED TARGET Ownership & Acyclic Dependency Rules (Not Yet Applied)
++
++> **Notice:** Target layout below will only be introduced incrementally in **Wave 1B** after explicit Pre-Wave Change Manifest approval. All existing Flask blueprint imports and public service entrypoints stay intact via compatibility facades.
++
++```text
++  LAYER 4 — TRANSPORT / ROUTES (Unchanged /api/v1/* & /api/v1/admin/* URLs)
++     │  Thin HTTP handlers: parse request, bind trace context, call service
++     ▼
++  LAYER 3 — DOMAIN SERVICES (5 Clear Ownership Groups — No Peer Cycles)
++     ├── Unified Sync Engine (transport | context/policy | domain writers)
++     ├── Identity & Devices  (auth | activation | secret recovery | system sync)
++     ├── Business Operations (counter | inventory | purchases | suppliers | phase1)
++     ├── Media & Distribution (media_sync | voice_models | app_updates)
++     └── Platform Governance (platform_admin | capabilities | health | diagnostics)
++     │
++     ▼
++  LAYER 2 — SHARED DOMAIN CONTRACTS (Breaks Circular Imports)
++     ├── Shared Sync Primitives (scope envelope, branch setting recorder, revision utils)
++     ├── Shared Device/Admin Primitives (activation identity & policy helpers)
++     └── Shared Business Validation Helpers
++     │
++     ▼
++  LAYER 1 — CORE & INTEGRATIONS (Zero Imports from app/modules/*)
++     config | database (tx hooks) | tracing (bounded async) | security |
++     feature_policy | errors | response | integrations/r2 (trace hooks)
++```
++
++### Target Acyclic Rules
++1. `app/core/*` and `app/integrations/*` MUST **never** import from `app/modules/*`.
++2. `app/modules/sync/*` domain writers MUST NOT circularly import from HTTP route modules (e.g., removing `from app.modules.business_counter.routes import query` inside `sync/routes.py` by moving the shared `query()` validator to a shared helper).
++3. `devices` and `platform_admin` share device-management primitives via a lower-level shared helper rather than importing each other's top-level services.
++4. `app/modules/sync/service.py` remains as a thin compatibility facade so all 60 existing test files and external callers continue passing without signature breakage.
+diff --git a/docs/architecture/ROUTE_CATALOG.md b/docs/architecture/ROUTE_CATALOG.md
+new file mode 100644
+index 0000000..70f37d9
+--- /dev/null
++++ b/docs/architecture/ROUTE_CATALOG.md
+@@ -0,0 +1,280 @@
++# KALLAH API (`Dev_v01`) — Complete Baseline Route Catalog
++
++> **Scope:** `App_api.kallah.in` — Branch `Dev_v01` ONLY  
++> **Baseline Commit SHA:** `86d080a829dd0024b361fcb5b51fe814a0749b91` (`2026-12-11 21:31:04 +0530`)  
++> **Extraction Method:** Verified AST inspection of `app/__init__.py` and all 15 `app/modules/*/routes.py` files  
++> **Contract Rule (Safeguard #5):** Every URL path, HTTP method, payload schema, error code, and Admin compatibility contract listed below MUST remain 100% unchanged across all restructuring waves.
++
++---
++
++## 1. Root & Gateway-Visible Endpoints (`app/__init__.py`)
++
++| Owner | HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|---|
++| `app.__init__` | `GET` | `/` | `index` | `public (service banner)` |
++| `diagnostics` (root rule) | `GET` | `/check` | `check_dashboard` | `owner/diagnostic gate` |
++
++## 2. Registered Blueprint Endpoints (`166` Routes Across 15 Modules)
++
++### Module Route Count Summary (Actual Existing vs. Proposed Target Grouping)
++
++| Actual Blueprint Module | URL Prefix | Verified Route Count | Proposed Target Group (Not Yet Applied) |
++|---|---|---:|---|
++| `app_updates` | `/api/v1` | 1 | Media & Distribution |
++| `auth` | `/api/v1` | 3 | Identity & Devices |
++| `business_counter` | `/api/v1` | 38 | Business Operations |
++| `capabilities` | `/api/v1` | 1 | Platform Governance |
++| `devices` | `/api/v1` | 21 | Identity & Devices |
++| `diagnostics` | `/api/v1` | 4 | Platform Governance |
++| `health` | `/api/v1` | 1 | Platform Governance |
++| `inventory` | `/api/v1` | 5 | Business Operations |
++| `media_sync` | `/api/v1` | 5 | Media & Distribution |
++| `phase1` | `/api/v1` | 8 | Business Operations (Legacy Phase-1 Compatibility) |
++| `platform_admin` | `/api/v1/admin` | 48 | Platform Governance (Admin App Compatibility) |
++| `purchases` | `/api/v1` | 4 | Business Operations |
++| `suppliers` | `/api/v1` | 8 | Business Operations |
++| `sync` | `/api/v1` | 17 | Unified Sync Engine |
++| `voice_models` | `/api/v1` | 2 | Media & Distribution |
++| **Total Blueprint Routes** | — | **166** | **+ 2 root endpoints (`/` and `/check`) = 168 total** |
++
++### Actual Existing Module: `app/modules/app_updates/routes.py` (`1` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `GET` | `/api/v1/app-updates/latest` | `latest` | `public / handler-checked` |
++
++### Actual Existing Module: `app/modules/auth/routes.py` (`3` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `POST` | `/api/v1/auth/login` | `login` | `public / handler-checked` |
++| `POST` | `/api/v1/auth/refresh` | `refresh` | `public / handler-checked` |
++| `POST` | `/api/v1/auth/logout` | `logout` | `require_authentication` |
++
++### Actual Existing Module: `app/modules/business_counter/routes.py` (`38` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `POST` | `/api/v1/business/operations` | `operation` | `require_authentication` |
++| `GET` | `/api/v1/business/receipts/<operation_id>` | `receipt` | `require_authentication` |
++| `GET` | `/api/v1/cash/sessions` | `cash_sessions` | `require_authentication` |
++| `GET` | `/api/v1/cash/sessions/<int:session_id>/entries` | `cash_entries` | `require_authentication` |
++| `GET` | `/api/v1/sales` | `sales` | `require_authentication` |
++| `GET` | `/api/v1/sales/<int:document_id>` | `sale` | `require_authentication` |
++| `GET` | `/api/v1/sales/customers` | `customers` | `require_authentication` |
++| `GET` | `/api/v1/customers` | `customer_directory` | `require_authentication` |
++| `GET` | `/api/v1/business/directories/<module>` | `business_module_directory` | `require_authentication` |
++| `GET` | `/api/v1/employees` | `employees` | `require_authentication` |
++| `GET` | `/api/v1/assets` | `assets` | `require_authentication` |
++| `GET` | `/api/v1/employees/<int:user_id>/profile` | `employee_profile` | `require_authentication` |
++| `GET` | `/api/v1/employees/<int:user_id>/attendance` | `employee_attendance` | `require_authentication` |
++| `GET` | `/api/v1/employees/clock` | `employee_clock` | `require_authentication` |
++| `GET` | `/api/v1/orders` | `orders` | `require_authentication` |
++| `GET` | `/api/v1/orders/<int:order_id>` | `order_detail` | `require_authentication` |
++| `GET` | `/api/v1/expenses` | `expenses` | `require_authentication` |
++| `GET` | `/api/v1/reports/<kind>` | `source_report` | `require_authentication` |
++| `GET` | `/api/v1/reports/stock` | `stock_report` | `require_authentication` |
++| `POST` | `/api/v1/reports/<kind>/export` | `report_export` | `require_authentication` |
++| `GET` | `/api/v1/administration/activity` | `business_activity` | `require_authentication` |
++| `GET` | `/api/v1/dashboard/sources/<kind>` | `dashboard_source` | `require_authentication` |
++| `GET` | `/api/v1/dashboard/analytics/<kind>` | `dashboard_analytics` | `require_authentication` |
++| `GET` | `/api/v1/expenses/<int:expense_id>` | `expense_detail` | `require_authentication` |
++| `GET` | `/api/v1/assets/<int:asset_id>` | `asset_detail` | `require_authentication` |
++| `GET` | `/api/v1/assets/maintenance-queue` | `maintenance_queue` | `require_authentication` |
++| `GET` | `/api/v1/assets/<int:asset_id>/purchase-details` | `asset_purchase_details` | `require_authentication` |
++| `GET` | `/api/v1/assets/<int:asset_id>/maintenance` | `asset_maintenance` | `require_authentication` |
++| `GET` | `/api/v1/assets/<int:asset_id>/expenses` | `asset_expenses` | `require_authentication` |
++| `GET` | `/api/v1/branches/profile` | `branch_profile` | `require_authentication` |
++| `GET` | `/api/v1/branches/preferences/<section>` | `branch_preferences` | `require_authentication` |
++| `GET` | `/api/v1/branches/devices` | `branch_devices` | `require_authentication` |
++| `GET` | `/api/v1/branches/staff` | `branch_staff` | `require_authentication` |
++| `GET` | `/api/v1/returns` | `return_register` | `require_authentication` |
++| `GET` | `/api/v1/returns/<int:return_id>` | `return_details` | `require_authentication` |
++| `GET` | `/api/v1/customers/<int:customer_id>` | `customer_detail` | `require_authentication` |
++| `GET` | `/api/v1/customers/<int:customer_id>/history` | `customer_history` | `require_authentication` |
++| `GET` | `/api/v1/inventory/movements/<int:product_id>` | `stock_movements` | `require_authentication` |
++
++### Actual Existing Module: `app/modules/capabilities/routes.py` (`1` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `GET` | `/api/v1/business/capabilities` | `capabilities` | `require_authentication` |
++
++### Actual Existing Module: `app/modules/devices/routes.py` (`21` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `POST` | `/api/v1/devices/activate` | `activate` | `public / handler-checked` |
++| `POST` | `/api/v1/devices/activation-check` | `activation_check` | `public / handler-checked` |
++| `GET` | `/api/v1/devices/status` | `status` | `require_authentication` |
++| `GET` | `/api/v1/devices/system-sync` | `system_sync` | `require_authentication` |
++| `POST` | `/api/v1/devices/secret-access/request` | `request_secret_access` | `require_authentication` |
++| `POST` | `/api/v1/devices/secret-access/verify` | `verify_secret_access` | `require_authentication` |
++| `POST` | `/api/v1/devices/secret-access/recovery/request` | `request_secret_recovery` | `public / handler-checked` |
++| `POST` | `/api/v1/devices/secret-access/recovery/verify` | `verify_secret_recovery` | `public / handler-checked` |
++| `POST` | `/api/v1/device-data/requests` | `create_device_data_request` | `require_authentication` |
++| `GET` | `/api/v1/device-data/requests/<request_uid>` | `get_device_data_request` | `require_authentication` |
++| `GET` | `/api/v1/devices/commands` | `claim_device_commands` | `require_authentication` |
++| `POST` | `/api/v1/devices/commands/<command_uid>/result` | `submit_device_command_result` | `require_authentication` |
++| `POST` | `/api/v1/devices/owner/enroll` | `owner_enroll_device` | `require_authentication` |
++| `POST` | `/api/v1/devices/owner/<int:target_device_id>/assign` | `owner_assign_device` | `require_authentication` |
++| `POST` | `/api/v1/devices/owner/<int:target_device_id>/revoke` | `owner_revoke_device` | `require_authentication` |
++| `POST` | `/api/v1/devices/owner/license-rotate` | `owner_rotate_license` | `require_authentication` |
++| `GET` | `/api/v1/devices/owner/permissions` | `owner_list_permissions` | `require_authentication` |
++| `POST` | `/api/v1/devices/owner/permissions` | `owner_update_permissions` | `require_authentication` |
++| `GET` | `/api/v1/devices/branch-settings` | `get_branch_settings` | `require_authentication` |
++| `PUT` | `/api/v1/devices/branch-settings` | `put_branch_settings` | `require_authentication` |
++| `POST` | `/api/v1/devices/owner/work-items` | `owner_create_work_item` | `require_authentication` |
++
++### Actual Existing Module: `app/modules/diagnostics/routes.py` (`4` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `GET` | `/api/v1/diagnostics/connections` | `connections` | `require_authentication` |
++| `GET` | `/api/v1/diagnostics/database` | `database` | `require_authentication` |
++| `GET` | `/api/v1/diagnostics/r2` | `r2` | `require_authentication` |
++| `GET` | `/api/v1/diagnostics/environment` | `environment_diagnostics` | `public / handler-checked` |
++
++### Actual Existing Module: `app/modules/health/routes.py` (`1` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `GET` | `/api/v1/health` | `health` | `public / handler-checked` |
++
++### Actual Existing Module: `app/modules/inventory/routes.py` (`5` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `GET` | `/api/v1/inventory/catalog` | `normal_catalog` | `require_authentication` |
++| `GET` | `/api/v1/inventory/products` | `branch_products` | `require_authentication` |
++| `GET` | `/api/v1/inventory/stock/<int:product_id>` | `stock_balance` | `require_authentication` |
++| `POST` | `/api/v1/inventory/adjustments` | `stock_adjustment` | `require_authentication` |
++| `GET` | `/api/v1/inventory/adjustments/receipts/<operation_id>` | `stock_adjustment_receipt` | `require_authentication` |
++
++### Actual Existing Module: `app/modules/media_sync/routes.py` (`5` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `POST` | `/api/v1/media/upload-url` | `media_upload_url` | `require_authentication` |
++| `POST` | `/api/v1/media/manifest` | `media_manifest_upsert` | `require_authentication` |
++| `GET` | `/api/v1/media/manifest` | `media_manifest_get` | `require_authentication` |
++| `POST` | `/api/v1/media/download-url` | `media_download_url` | `require_authentication` |
++| `GET` | `/api/v1/media/catalog/search` | `media_catalog_search` | `require_authentication` |
++
++### Actual Existing Module: `app/modules/phase1/routes.py` (`8` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `GET` | `/api/v1/phase1/state` | `state` | `require_authentication` |
++| `POST` | `/api/v1/phase1/operations` | `operation` | `require_authentication` |
++| `GET` | `/api/v1/phase1/documents/<int:document_id>` | `document` | `require_authentication` |
++| `GET` | `/api/v1/phase1/receipts/<operation_id>` | `receipt` | `require_authentication` |
++| `GET` | `/api/v1/phase1/cash-sessions/<int:session_id>/entries` | `cash_entries` | `require_authentication` |
++| `GET` | `/api/v1/phase1/history` | `history` | `require_authentication` |
++| `GET` | `/api/v1/phase1/branch-products/<int:product_id>` | `branch_product` | `require_authentication` |
++| `GET` | `/api/v1/phase1/stock-movements/<int:product_id>` | `stock_movements` | `require_authentication` |
++
++### Actual Existing Module: `app/modules/platform_admin/routes.py` (`48` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `POST` | `/api/v1/admin/mobile/challenge` | `mobile_challenge` | `public / handler-checked` |
++| `POST` | `/api/v1/admin/mobile/session` | `mobile_session` | `public / handler-checked` |
++| `POST` | `/api/v1/admin/mobile/step-up/challenge` | `mobile_step_up_challenge` | `authenticated` |
++| `POST` | `/api/v1/admin/mobile/step-up` | `mobile_step_up` | `authenticated` |
++| `GET` | `/api/v1/admin/me` | `me` | `authenticated` |
++| `POST` | `/api/v1/admin/logout` | `logout` | `authenticated` |
++| `POST` | `/api/v1/admin/mobile/logout` | `logout` | `authenticated` |
++| `POST` | `/api/v1/admin/browser-login/logout` | `logout` | `authenticated` |
++| `POST` | `/api/v1/admin/browser-login/start` | `start` | `public / handler-checked` |
++| `POST` | `/api/v1/admin/browser-login/verify` | `verify` | `public / handler-checked` |
++| `GET` | `/api/v1/admin/browser-login/status` | `login_status` | `public / handler-checked` |
++| `GET` | `/api/v1/admin/browser-login/pending` | `pending_logins` | `authenticated` |
++| `POST` | `/api/v1/admin/browser-login/<lid>/challenge` | `login_challenge` | `authenticated` |
++| `POST` | `/api/v1/admin/browser-login/<lid>/confirm` | `confirm` | `authenticated` |
++| `POST` | `/api/v1/admin/browser-login/<lid>/reject` | `reject` | `authenticated` |
++| `GET` | `/api/v1/admin/pos-secret-access/pending` | `pending_pos_secret_access` | `authenticated` |
++| `POST` | `/api/v1/admin/pos-secret-access/<rid>/challenge` | `pos_secret_access_challenge` | `authenticated` |
++| `POST` | `/api/v1/admin/pos-secret-access/<rid>/confirm` | `pos_secret_access_confirm` | `authenticated` |
++| `POST` | `/api/v1/admin/pos-secret-access/<rid>/reject` | `pos_secret_access_reject` | `authenticated` |
++| `GET` | `/api/v1/admin/sessions` | `sessions` | `authenticated` |
++| `POST` | `/api/v1/admin/sessions/<sid>/challenge` | `revoke_challenge` | `authenticated` |
++| `POST` | `/api/v1/admin/sessions/<sid>/revoke` | `revoke` | `authenticated` |
++| `GET` | `/api/v1/admin/dashboard` | `dashboard` | `authenticated` |
++| `GET` | `/api/v1/admin/system/providers` | `providers` | `authenticated` |
++| `GET` | `/api/v1/admin/audit` | `audit` | `authenticated` |
++| `POST` | `/api/v1/admin/licenses/<int:license_id>/reveal-challenge` | `license_reveal_challenge` | `authenticated` |
++| `POST` | `/api/v1/admin/licenses/<int:license_id>/reveal` | `license_reveal` | `authenticated` |
++| `POST` | `/api/v1/admin/approvals` | `stage` | `authenticated` |
++| `GET` | `/api/v1/admin/approvals` | `approvals` | `authenticated` |
++| `GET` | `/api/v1/admin/approvals/pending` | `approvals` | `authenticated` |
++| `GET` | `/api/v1/admin/approvals/<aid>` | `approval` | `authenticated` |
++| `POST` | `/api/v1/admin/approvals/<aid>/challenge` | `approval_challenge` | `authenticated` |
++| `POST` | `/api/v1/admin/approvals/<aid>/decide` | `decide` | `authenticated` |
++| `POST` | `/api/v1/admin/approvals/<aid>/commit` | `commit` | `authenticated` |
++| `GET` | `/api/v1/admin/tenants/next-code` | `tenant_next_code` | `authenticated` |
++| `GET` | `/api/v1/admin/tenants/<tid>/branches` | `tenant_branches` | `authenticated` |
++| `GET` | `/api/v1/admin/plans/overview` | `plan_overview` | `authenticated` |
++| `GET, PATCH` | `/api/v1/admin/plans/<pid>/entitlements` | `plan_entitlements` | `authenticated` |
++| `GET, POST` | `/api/v1/admin/<name>` | `collection` | `authenticated` |
++| `GET, PATCH` | `/api/v1/admin/<name>/<target>` | `record` | `authenticated` |
++| `POST` | `/api/v1/admin/devices/register` | `register_device` | `authenticated` |
++| `POST` | `/api/v1/admin/licenses/<target>/renew` | `renew` | `authenticated` |
++| `POST` | `/api/v1/admin/licenses/<target>/rotate-key` | `rotate` | `authenticated` |
++| `POST` | `/api/v1/admin/devices/<target>/rotate-installation-key` | `rotate` | `authenticated` |
++| `GET` | `/api/v1/admin/permissions/effective` | `effective_permissions` | `authenticated` |
++| `GET` | `/api/v1/admin/branches/<int:branch_id>/owner-device-policy` | `get_branch_owner_device_policy` | `authenticated` |
++| `POST` | `/api/v1/admin/branches/<int:branch_id>/owner-device-policy/challenge` | `branch_owner_device_policy_challenge` | `authenticated` |
++| `POST` | `/api/v1/admin/branches/<int:branch_id>/owner-device-policy` | `update_branch_owner_device_policy` | `authenticated` |
++
++### Actual Existing Module: `app/modules/purchases/routes.py` (`4` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `GET` | `/api/v1/purchases` | `purchases` | `require_authentication` |
++| `GET` | `/api/v1/purchases/<int:document_id>` | `purchase` | `require_authentication` |
++| `POST` | `/api/v1/purchases/operations` | `purchase_operation` | `require_authentication` |
++| `GET` | `/api/v1/purchases/receipts/<operation_id>` | `purchase_receipt` | `require_authentication` |
++
++### Actual Existing Module: `app/modules/suppliers/routes.py` (`8` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `GET` | `/api/v1/suppliers` | `suppliers` | `require_authentication` |
++| `POST` | `/api/v1/suppliers/operations` | `supplier_operation` | `require_authentication` |
++| `GET` | `/api/v1/suppliers/<int:supplier_id>` | `supplier_detail` | `require_authentication` |
++| `GET` | `/api/v1/suppliers/receipts/<operation_id>` | `receipt` | `require_authentication` |
++| `GET` | `/api/v1/supplier-directory` | `normal_supplier_directory` | `require_authentication` |
++| `GET` | `/api/v1/supplier-directory/<int:supplier_id>` | `normal_supplier_detail` | `require_authentication` |
++| `POST` | `/api/v1/supplier-directory/operations` | `normal_supplier_operation` | `require_authentication` |
++| `GET` | `/api/v1/supplier-directory/receipts/<operation_id>` | `normal_supplier_receipt` | `require_authentication` |
++
++### Actual Existing Module: `app/modules/sync/routes.py` (`17` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `GET` | `/api/v1/sync/operational/policy` | `operational_effective_policy` | `require_authentication` |
++| `GET` | `/api/v1/sync/operational/policy-v2` | `operational_effective_policy_v2` | `require_authentication` |
++| `GET` | `/api/v1/sync/operational/lease` | `operational_read_lease` | `require_authentication` |
++| `GET` | `/api/v1/sync/operational/dashboard/<kind>` | `operational_dashboard_sources` | `require_authentication` |
++| `GET` | `/api/v1/sync/operational/sales/changes` | `operational_sales_changes` | `require_authentication` |
++| `GET` | `/api/v1/sync/operational/customers/<mode>` | `operational_customers` | `require_authentication` |
++| `GET` | `/api/v1/sync/operational/entities/<domain>` | `operational_entity_sources` | `require_authentication` |
++| `GET` | `/api/v1/sync/capabilities` | `capabilities` | `require_authentication` |
++| `GET` | `/api/v1/sync/bootstrap` | `bootstrap` | `require_authentication` |
++| `POST` | `/api/v1/sync/push` | `push` | `require_authentication` |
++| `GET` | `/api/v1/sync/pull` | `pull` | `require_authentication` |
++| `GET` | `/api/v1/sync/v2/capabilities` | `v2_capabilities` | `require_authentication` |
++| `POST` | `/api/v1/sync/v2/commands` | `v2_commands` | `require_authentication` |
++| `POST` | `/api/v1/sync/v2/record-check` | `v2_record_check` | `require_authentication` |
++| `GET` | `/api/v1/sync/v2/changes` | `v2_changes` | `require_authentication` |
++| `POST` | `/api/v1/sync/v2/checkpoints` | `v2_checkpoints` | `require_authentication` |
++| `GET` | `/api/v1/sync/v2/snapshot` | `v2_snapshot` | `require_authentication` |
++
++### Actual Existing Module: `app/modules/voice_models/routes.py` (`2` routes)
++
++| HTTP Method(s) | Full Path | Handler | Auth / Guard |
++|---|---|---|---|
++| `POST` | `/api/v1/voice-models/upload-url` | `upload_url` | `require_authentication` |
++| `GET` | `/api/v1/voice-models/latest` | `latest_model` | `require_authentication` |
++
+diff --git a/docs/architecture/SYNC_DOMAIN_REGISTRY.md b/docs/architecture/SYNC_DOMAIN_REGISTRY.md
+new file mode 100644
+index 0000000..5490f36
+--- /dev/null
++++ b/docs/architecture/SYNC_DOMAIN_REGISTRY.md
+@@ -0,0 +1,89 @@
++# KALLAH API (`Dev_v01`) — Sync Domain Registry & Trace Coverage Matrix
++
++> **Repository:** `dnatechy/App_api.kallah.in`  
++> **Branch Scope:** `Dev_v01` ONLY  
++> **Baseline Commit SHA:** `86d080a829dd0024b361fcb5b51fe814a0749b91` (`2026-12-11 21:31:04 +0530`)  
++> **Contract Version:** `V2_CONTRACT_VERSION = 2` (`V2_SCHEMA_MIN = 7`, `V2_SCHEMA_MAX = 11`, `V2_FILTER_VERSION = 1`, `V2_MAX_COMMANDS = 20`, `V2_MAX_CHANGES = 50`, `V2_MAX_SNAPSHOT_ITEMS = 5000`)
++
++---
++
++## 1. ACTUAL EXISTING Sync Engines & Pathways (`Dev_v01@86d080a`)
++
++All six sync engine categories currently exist across **five separate API modules**:
++
++| Sync Engine Category | Actual API Module(s) | Existing Endpoints (Unchanged) | Backing Tables / Storage | Current Traceability Status |
++|---|---|---|---|---|
++| **1. System Sync** | `devices` (`system_sync.py`, `service.py`) | `GET /api/v1/devices/system-sync`, `/devices/status`, `/devices/activate`, `/devices/activation-check`, `/devices/secret-access/*` | Device registration, policy/entitlement tables, `ops_device_commands` | `g.request_id` only; no persistent trace correlation |
++| **2. Business Transaction Sync (v2)** | `sync` (`service.py`, `business/module_graphs.py`, `business/customers.py`) | `GET /api/v1/sync/v2/capabilities`, `POST /sync/v2/commands`, `GET /sync/v2/changes`, `POST /sync/v2/checkpoints`, `GET /sync/v2/snapshot`, `POST /sync/v2/record-check` | `ops_replica_log`, `syn_replica_identity`, `syn_replica_checkpoints`, `org_tenants` (`replica_epoch`, `replica_floor_seq`, `replica_head_seq`) + canonical business tables | Idempotent `record_uid` (`operation_uid`) exists in DB, but no unified trace log or DB tx hook |
++| **3. Financial Sync (Canonical Graph inside v2 + Legacy Phase 1)** | `sync` (`service.py` lines 2653–4303), `phase1`, `business_counter` | `POST /api/v1/sync/v2/commands`, `POST /sync/v2/record-check`, `GET /sync/operational/sales/changes`, `/api/v1/phase1/*` | Canonical sales, payments, cash register, returns, credit obligation tables + `ops_replica_log` | Atomic SQLAlchemy tx exists; no structured commit/rollback/rejection stage trace |
++| **4. Settings & Regional Sync** | `sync` (`_v2_apply_branch_settings`, `_v2_apply_regional_name`), `devices` (`REPLICABLE_BRANCH_SETTING_KEYS`) | `POST /api/v1/sync/v2/commands`, `GET /sync/v2/changes`, `GET /devices/system-sync` | `ops_branch_settings`, regional names table (`20261208_regional_names.sql`) | Replicable key allowlist exists; Defect #2 affects POS print-settings enqueueing |
++| **5. Media & Voice Sync (R2)** | `media_sync` (`service.py`), `voice_models` (`service.py`) | `POST /api/v1/media/upload-url`, `POST/GET /media/manifest`, `POST /media/download-url`, `GET /media/catalog/search`, `/voice-models/*` | Media manifest tables + Cloudflare R2 (`kallah-dev`) | No R2 presign/upload/download trace checkpoints |
++| **6. Infrastructure & Operational Read Sync** | `sync` (`operational.py`, `dashboard_sources.py`, `module_sources.py`, `sales_changes.py`), `sync` (v1 legacy), `app_updates` | `GET /sync/operational/policy`, `/policy-v2`, `/lease`, `/dashboard/<kind>`, `/customers/<mode>`, `/entities/<domain>`, `/sync/bootstrap`, `/sync/push`, `/sync/pull`, `/app-updates/latest` | Policy leases, `ops_sync_operations` (v1), R2 app-update manifests (`kallah-dev`) | No trace correlation linking lease/policy/update checks to sync failures |
++
++---
++
++## 2. ACTUAL EXISTING v2 Domain Registry (All 30 Enabled Domains Verified)
++
++### A. Core Operational Domains (3)
++- `customer` — Customer directory & canonical profile sync
++- `branch_settings` — Replicable branch settings (`ops_branch_settings`, gated by `REPLICABLE_BRANCH_SETTING_KEYS`, including `inventory.print_categories`, `inventory.product_print_rules`, `ext.feature_config`)
++- `work_items` — Shared branch maintenance/work queue items
++
++### B. Inventory Domains (`V2_INVENTORY_DOMAINS` — 8)
++- `inv_unit` — Units of measure
++- `inv_category` — Product categories
++- `inv_product` — Catalog products
++- `inv_branch_item` — Branch-scoped item pricing/configuration
++- `inv_stock_movement` — Stock ledger adjustments & movements (with row lock)
++- `inv_unit_conversion` — Unit conversion factors
++- `inv_stock_reservation` — Reserved stock balances
++- `inv_stock_cost` — Stock costing records
++
++### C. Business & Financial Module Domains (`V2_MODULE_DOMAINS` — 15)
++- **Financial Graph Domains:** `sales_document`, `order_document`, `purchase_document`, `return_document`, `cash_register`, `credit_obligation`, `expense_entry`
++- **Supplier & CRM Domains:** `supplier`, `supplier_catalog`, `crm_group`, `crm_engagement`
++- **Branch Operations & Reporting Domains:** `staff_hr`, `branch_ops`, `asset_ops`, `report_def`
++
++### D. Regional Name Domains (`V2_REGIONAL_NAME_DOMAINS` — 4, Parent-Scoped)
++- `regional_name_product` (parent: `inv_product`)
++- `regional_name_category` (parent: `inv_category`)
++- `regional_name_customer` (parent: `customer`)
++- `regional_name_supplier` (parent: `supplier`)
++
++> **Total Verified v2 Sync Domains:** `3 + 8 + 15 + 4 = 30` domains, mapped across `18` page stream filters in `V2_PAGE_DOMAINS` (`customers`, `people`, `suppliers`, `sales`, `orders`, `purchase`, `returns`, `cash`, `credit`, `credit_dues`, `expenses`, `employees`, `branches`, `assets`, `reports`, `dashboard`, `administration`, `inventory`).
++
++---
++
++## 3. Persistent Correlation Keys (Already Persisted — Zero DDL Needed for Wave 1A)
++
++To correlate retries, app restarts, and peer-device pulls durably without breaking MariaDB schema parity:
++
++| Correlation Key | POS Persistent Store (SQLCipher) | API Persistent Store (MariaDB `dnatechy_kallah`) | Lifecycle Role |
++|---|---|---|---|
++| `operation_uid` | `syn_replica_commands.record_uid` | `ops_replica_log.record_uid` (v2) / `ops_sync_operations.operation_id` (v1) | Survives retries, app restarts, and duplicate replays; primary durable correlation anchor |
++| `installation_uid` + `local_seq` | `syn_replica_commands.(installation_uid, local_seq)` | `ops_replica_log.(installation_uid, local_seq)` | Guarantees per-device ordering and idempotency conflict detection |
++| `aggregate_kind` + `aggregate_uid` | `syn_replica_commands.(aggregate_kind, aggregate_uid)` | `ops_replica_log.(aggregate_kind, aggregate_uid)` | Links every entity mutation (e.g., sale bill, customer, product) across devices |
++| `change_seq` + `result_revision` | `syn_replica_checkpoints.applied_seq` & `syn_replica_identity.server_revision` | `ops_replica_log.(change_seq, result_revision)` | Links committed server writes directly to **Peer-Device Pull** (`GET /sync/v2/changes`) |
++| `X-Kallah-Trace-Id` *(Proposed Wave 1A)* | Generated per sync batch/action; echoed in HTTP headers | Read/minted in `before_request`, echoed in `after_request` header, logged with `operation_uid` | Links individual HTTP attempts, DB commit/rollback events, and R2 operations |
++
++---
++
++## 4. Known Existing Sync Defects (Scheduled for Separately Approved Wave 1D Patches)
++
++| Defect ID | Affected Engine / Domain | Verified Code Location | Root Cause Summary | Wave |
++|---|---|---|---|---|
++| **DEF-SYNC-01** | Financial Sync (`sales_document`) | POS `lib/features/sales/sales_service.dart` (`voidPostedBill`) ↔ API `app/modules/sync/service.py` (financial-graph guard) | `voidPostedBill` sends financial soft-delete tombstones that the API financial-graph guard currently rejects. | Wave 1D (Separate Patch #1) |
++| **DEF-SYNC-02** | Settings Sync (`branch_settings`) | POS `lib/core/common/feature_json_store.dart` (lines 74, 85, 101) ↔ API `app/modules/devices/system_sync.py` | Uses `inventory.products.update` (missing from `InventoryFunctionKeys`) and catches offline/write failure by marking local `sync_status = 'SYNCED'` without enqueuing an outbox command. | Wave 1D (Separate Patch #2) |
++
++---
++
++## 5. PROPOSED TARGET 6-Checkpoint Trace Coverage Matrix (Not Yet Applied)
++
++| Sync Engine / Domain Group | 1. Local Save (POS) | 2. Outbox (POS) | 3. API Transport (POS+API) | 4. DB Commit / Rollback (API) | 5. R2 Operation (API+POS) | 6. Peer-Device Pull (API+POS) |
++|---|---|---|---|---|---|---|
++| **System Sync** (activation, status, policy, device commands) | Local policy/device state save | Device ack / secret request | `X-Kallah-Trace-Id` on `/devices/*` | SQLAlchemy begin/commit/rollback | N/A | Policy/command refresh on peer |
++| **Business Transaction Sync** (Inventory, Customers, Suppliers, CRM, Ops) | Atomic SQLCipher write | `syn_replica_commands` enqueue/retry | `X-Kallah-Trace-Id` on `/sync/v2/*` | `ops_replica_log` commit/rollback + `operation_uid` | N/A | `/sync/v2/changes` + `change_seq` + checkpoint |
++| **Financial Sync** (Sales, Payments, Cash, Returns, Credit, Purchases) | Atomic SQLCipher financial tx | `syn_replica_commands` + `request_hash` | `X-Kallah-Trace-Id` on `/sync/v2/commands` & `/record-check` | Atomic financial graph commit/rollback + guard reject reason | N/A | Peer `/sync/v2/changes` + `/sync/v2/record-check` parity |
++| **Settings & Regional Sync** (`branch_settings`, regional names) | Atomic SQLCipher setting/name write | `syn_replica_commands` enqueue/retry | `X-Kallah-Trace-Id` + `X-Kallah-Regional-Names` | `ops_branch_settings` / regional table commit/rollback | N/A | Peer `/sync/v2/changes` + `/devices/system-sync` |
++| **Media & Voice Sync** (product images, logos, receipt fonts, voice) | Local file/manifest metadata save | Media sync queue state | `X-Kallah-Trace-Id` on `/media/*` & `/voice-models/*` | Media manifest DB commit/rollback | `kallah-dev` presign PUT/GET + upload/download verify | Peer manifest fetch + R2 download verify |
++| **Infrastructure Sync** (leases, capabilities, v1 legacy, app updates) | Local lease/cache persistence | v1 ops / lease renewal | `X-Kallah-Trace-Id` on `/sync/operational/*`, `/sync/*`, `/app-updates/*` | Read/write tx hook | `kallah-dev` update manifest & installer presign | Peer capability/lease/update verification |
